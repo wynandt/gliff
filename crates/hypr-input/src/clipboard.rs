@@ -44,14 +44,20 @@ pub enum ClipboardEvent {
     /// when it was cleared). Read one with [`Clipboard::receive`].
     Selection { mime_types: Vec<String> },
     /// An application pastes from the selection set with [`Clipboard::offer`]:
-    /// write the item in `mime_type` to `fd` and close it.
-    Paste { mime_type: String, fd: OwnedFd },
+    /// write the item in `mime_type` to `fd` and close it. `serial` is the one
+    /// that selection was offered with, so a paste of a selection replaced
+    /// since can be told from one of the current selection.
+    Paste {
+        mime_type: String,
+        fd: OwnedFd,
+        serial: u32,
+    },
 }
 
 pub type ClipboardSink = Box<dyn FnMut(ClipboardEvent) + Send>;
 
 enum Cmd {
-    Offer(Vec<String>),
+    Offer(Vec<String>, u32),
     Receive {
         mime_type: String,
         reply: mpsc::Sender<Result<OwnedFd>>,
@@ -66,6 +72,9 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
+    /// Start the clipboard thread. The selection current at startup is
+    /// reported to `sink` before this returns, so the owner can tell it from
+    /// later changes.
     pub fn start(target: Target, sink: ClipboardSink) -> Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (cmd, join) = spawn(target, sink, ready_tx)?;
@@ -80,10 +89,10 @@ impl Clipboard {
     }
 
     /// Become the compositor's selection, offering `mime_types`; each paste
-    /// arrives as [`ClipboardEvent::Paste`]. An empty list withdraws our
-    /// selection if we still hold it.
-    pub fn offer(&self, mime_types: Vec<String>) {
-        let _ = self.cmd.send(Cmd::Offer(mime_types));
+    /// arrives as [`ClipboardEvent::Paste`] carrying `serial`. An empty list
+    /// withdraws our selection if we still hold it.
+    pub fn offer(&self, mime_types: Vec<String>, serial: u32) {
+        let _ = self.cmd.send(Cmd::Offer(mime_types, serial));
     }
 
     /// Ask the current selection's owner for `mime_type`; the returned pipe
@@ -175,6 +184,9 @@ fn run(
     let seat = state.seat.wl_seat()?.clone();
     let device = state.manager.get_data_device(&seat, &qh, ());
     state.device = Some(device);
+    // The device reports the current selection at once; take it in before
+    // signalling ready, so it reaches the sink ahead of any later change.
+    queue.roundtrip(&mut state)?;
     let _ = ready_tx.send(Ok(()));
 
     let result = hypr_wl::run_loop(conn, queue, rx, &mut state);
@@ -187,8 +199,8 @@ impl LoopState for State {
 
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Offer(mimes) if mimes.is_empty() => self.withdraw(),
-            Cmd::Offer(mimes) => self.set_selection(mimes),
+            Cmd::Offer(mimes, _) if mimes.is_empty() => self.withdraw(),
+            Cmd::Offer(mimes, serial) => self.set_selection(mimes, serial),
             Cmd::Receive { mime_type, reply } => {
                 let _ = reply.send(self.receive(&mime_type));
             }
@@ -207,8 +219,8 @@ impl LoopState for State {
 }
 
 impl State {
-    fn set_selection(&mut self, mimes: Vec<String>) {
-        let src = self.manager.create_data_source(&self.qh, ());
+    fn set_selection(&mut self, mimes: Vec<String>, serial: u32) {
+        let src = self.manager.create_data_source(&self.qh, serial);
         for m in &mimes {
             src.offer(m.clone());
         }
@@ -418,12 +430,12 @@ impl Dispatch<ExtDataControlOfferV1, ()> for State {
     }
 }
 
-impl Dispatch<ExtDataControlSourceV1, ()> for State {
+impl Dispatch<ExtDataControlSourceV1, u32> for State {
     fn event(
         s: &mut Self,
         src: &ExtDataControlSourceV1,
         e: source::Event,
-        _: &(),
+        serial: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -431,11 +443,19 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
         match e {
             source::Event::Send { mime_type, fd } if ours => {
                 if mime_type != OWN_SOURCE_MIME {
-                    (s.sink)(ClipboardEvent::Paste { mime_type, fd });
+                    (s.sink)(ClipboardEvent::Paste {
+                        mime_type,
+                        fd,
+                        serial: *serial,
+                    });
                 }
             }
-            source::Event::Cancelled if ours => {
-                s.our_source = None;
+            // Another client took the selection; the source is done for.
+            source::Event::Cancelled => {
+                if ours {
+                    s.our_source = None;
+                }
+                src.destroy();
             }
             _ => {}
         }

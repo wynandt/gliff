@@ -249,15 +249,21 @@ Every crate with `unsafe` documents the safety requirements at each block.
   spool directory and hands its applications a URI list pointing there. A
   spool is removed five minutes after its offer is replaced, so an
   application can still open what it was just handed, or when the session
-  ends. A loop guard on each side (a marker mime type on the server's
-  source, a check for our own proxy provider on the client) stops a proxy we
-  set from being offered back, and from being read to serve the peer. A paste is a
+  ends. A loop guard on each side stops a proxy we set from being offered
+  back, and from being read to serve the peer: both sides advertise a marker
+  mime type on their proxy, never forward it, and treat a selection that
+  carries it (theirs, or another gliff process's) as no local copy. The
+  selection the server held before a client connected is not offered, so
+  connecting does not replace the client's clipboard. A paste is a
   job: one that outlasts a quiet second is reported every 250 ms with bytes
   done, total and rate, until it ends. The client shows a bar with a cancel
   button over the video; the server, which has no window, posts a desktop
   notification with a progress bar and a Cancel action over
   `org.freedesktop.Notifications`. Cancel drops the fetch, which sends
-  `Abort`. A failed paste is always reported, however short.
+  `Abort`. A failed paste is always reported, however short, unless the
+  pasting application closed its pipe (for example a clipboard watcher
+  that timed out). Those end as cancelled, which is only shown for a job
+  already on screen.
 
 ## Measurements
 

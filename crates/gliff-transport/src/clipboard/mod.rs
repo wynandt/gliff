@@ -21,7 +21,8 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use gliff_proto::clipboard::{Assembler, ChunkError, SendWindow, CHUNK, WINDOW};
 use gliff_proto::{ClipboardFile, ClipboardItem, ClipboardMsg};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::net::unix::pipe;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::AbortHandle;
 
@@ -66,10 +67,24 @@ pub enum TransferError {
     Io(#[from] io::Error),
 }
 
+impl TransferError {
+    /// Whether the pasting application closed its end (for example a clipboard
+    /// watcher that timed out) rather than the transfer failing. That needs no
+    /// error notification.
+    pub fn is_abandoned(&self) -> bool {
+        matches!(self, TransferError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe)
+    }
+}
+
 /// Destination of a fetched item.
 pub trait ChunkSink {
     fn write(&mut self, chunk: Bytes) -> impl std::future::Future<Output = io::Result<()>>;
     fn finish(&mut self) -> impl std::future::Future<Output = io::Result<()>>;
+    /// Resolves once the destination can take no more, so a fetch waiting
+    /// for the peer stops at once. Never, unless the sink can tell.
+    fn closed(&mut self) -> impl std::future::Future<Output = ()> {
+        std::future::pending()
+    }
 }
 
 /// Source of a served item, read chunk by chunk until `None`.
@@ -90,6 +105,25 @@ impl<W: AsyncWrite + Unpin> ChunkSink for WriteSink<W> {
     }
 }
 
+/// The pipe of an application that pastes as a sink. Unlike a [`WriteSink`]
+/// it notices the application closing its end while no chunk is due.
+pub struct PipeSink(pub pipe::Sender);
+
+impl ChunkSink for PipeSink {
+    async fn write(&mut self, chunk: Bytes) -> io::Result<()> {
+        self.0.write_all(&chunk).await
+    }
+
+    async fn finish(&mut self) -> io::Result<()> {
+        self.0.shutdown().await
+    }
+
+    async fn closed(&mut self) {
+        // The write end of a pipe reports an error once no reader is left.
+        let _ = self.0.ready(Interest::ERROR).await;
+    }
+}
+
 /// A channel to another thread as a sink; dropping the receiver fails it.
 impl ChunkSink for mpsc::Sender<Bytes> {
     async fn write(&mut self, chunk: Bytes) -> io::Result<()> {
@@ -101,19 +135,21 @@ impl ChunkSink for mpsc::Sender<Bytes> {
     async fn finish(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    async fn closed(&mut self) {
+        mpsc::Sender::closed(self).await
+    }
 }
 
-/// Any `AsyncRead` (a source pipe, a file) as a source, in full chunks.
+/// Any `AsyncRead` (a source pipe, a file) as a source. Each chunk is what
+/// one read returns, so the bytes a source has written go out at once even
+/// if it is slow to write the rest or to close its end.
 pub struct ReadSource<R>(pub R);
 
 impl<R: AsyncRead + Unpin> ChunkSource for ReadSource<R> {
     async fn next(&mut self) -> io::Result<Option<Bytes>> {
         let mut buf = BytesMut::with_capacity(CHUNK);
-        while buf.len() < CHUNK {
-            if self.0.read_buf(&mut buf).await? == 0 {
-                break;
-            }
-        }
+        self.0.read_buf(&mut buf).await?;
         Ok((!buf.is_empty()).then(|| buf.freeze()))
     }
 }
@@ -362,7 +398,11 @@ impl Transfers {
             .map_err(|_| TransferError::PeerGone)?;
         let mut received = 0u64;
         loop {
-            let chunk = match tokio::time::timeout(IDLE_TIMEOUT, rx.recv()).await {
+            let next = tokio::select! {
+                next = tokio::time::timeout(IDLE_TIMEOUT, rx.recv()) => next,
+                _ = sink.closed() => return Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
+            };
+            let chunk = match next {
                 Err(_) => return Err(TransferError::Timeout),
                 Ok(None) => return Err(TransferError::PeerGone),
                 Ok(Some(Chunk::Fail(e))) => {
@@ -1014,6 +1054,56 @@ mod tests {
             let r = fetch_files(&a, &files, 0, &spool, &Meter::default()).await;
             assert!(matches!(r, Err(TransferError::Io(_))), "{r:?}");
             assert!(!base.path().join("escape").exists());
+        });
+    }
+
+    #[test]
+    fn a_read_source_streams_what_a_slow_writer_has_written() {
+        run(async {
+            // The writer keeps its end open, as a source that is slow to
+            // write the rest or to close would.
+            let (mut writer, reader) = tokio::io::duplex(64);
+            writer.write_all(b"abc").await.unwrap();
+            let mut source = ReadSource(reader);
+            let first = tokio::time::timeout(Duration::from_secs(1), source.next())
+                .await
+                .expect("the bytes written so far were held back")
+                .unwrap();
+            assert_eq!(first.as_deref(), Some(&b"abc"[..]));
+            drop(writer);
+            assert_eq!(source.next().await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_paste_pipe_closed_mid_fetch_ends_it_and_aborts_the_peer() {
+        run(async {
+            let (out, mut wire) = outbound_channel();
+            let a = Transfers::new(out, Side::Client);
+            let (target, reader) = pipe::pipe().unwrap();
+            let fetch = tokio::task::spawn_local({
+                let a = a.clone();
+                async move {
+                    a.fetch(ClipboardItem::Mime("x".into()), 0, PipeSink(target), None)
+                        .await
+                }
+            });
+            let Some((ClipboardMsg::Request { id, .. }, _)) = wire.recv().await else {
+                panic!("no request was sent");
+            };
+            // Nothing is served; the application that pasted gives up.
+            drop(reader);
+            let r = tokio::time::timeout(Duration::from_secs(1), fetch)
+                .await
+                .expect("a closed paste pipe went unnoticed")
+                .unwrap();
+            assert!(matches!(&r, Err(e) if e.is_abandoned()), "{r:?}");
+            assert!(a.inner.borrow().incoming.is_empty());
+            let abort = tokio::time::timeout(Duration::from_secs(1), wire.recv())
+                .await
+                .expect("the peer was not told to stop")
+                .unwrap();
+            assert_eq!(abort.0, ClipboardMsg::Abort { id });
         });
     }
 }

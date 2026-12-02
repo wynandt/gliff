@@ -101,7 +101,8 @@ progress with a cancel button. Pasted files are kept in `~/.cache/gliff/clipboar
 
 What you copy locally is offered only to the machine in the tab you are
 looking at. Switching tabs withdraws it from the old machine and offers your
-current clipboard to the new one.
+current clipboard to the new one. Connecting does not replace your
+clipboard with whatever the remote machine had copied before.
 
 Clipboard sharing trusts the host you are looking at: it can request the
 advertised clipboard contents without a local paste. Use `gliff --no-clipboard`

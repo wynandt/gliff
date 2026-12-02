@@ -92,6 +92,10 @@ impl<S: ChunkSink> ChunkSink for Metered<S> {
     async fn finish(&mut self) -> io::Result<()> {
         self.sink.finish().await
     }
+
+    async fn closed(&mut self) {
+        self.sink.closed().await
+    }
 }
 
 /// The jobs of one bridge. `report` is called on the owner's thread with
@@ -205,6 +209,10 @@ impl Jobs {
         let Some(job) = removed else { return };
         let state = match outcome {
             Ok(()) => State::Done,
+            Err(e) if e.is_abandoned() => {
+                tracing::debug!(id, error = %e, "paste given up");
+                State::Cancelled
+            }
             Err(e) => State::Failed(e.to_string()),
         };
         if job.shown || matches!(state, State::Failed(_)) {
@@ -367,6 +375,33 @@ mod tests {
             let (_, p) = rx.recv().await.unwrap();
             assert!(matches!(p.state, State::Failed(_)), "{p:?}");
             assert_eq!(p.percent(), None);
+        });
+    }
+
+    #[test]
+    fn a_paste_given_up_by_its_target_is_no_failure() {
+        run(async {
+            tokio::time::pause();
+            let (jobs, mut rx) = jobs();
+            let gone = || TransferError::Io(io::ErrorKind::BrokenPipe.into());
+            jobs.run("x".into(), None, move |_| async move { Err(gone()) });
+            tokio::time::sleep(QUIET * 2).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "a short abandoned paste was reported"
+            );
+
+            // One the user has seen ends as cancelled, not failed.
+            let id = jobs.run("z".into(), None, move |_| async move {
+                tokio::time::sleep(QUIET * 2).await;
+                Err(gone())
+            });
+            let mut last = rx.recv().await.unwrap();
+            while !last.1.is_final() {
+                last = rx.recv().await.unwrap();
+            }
+            assert_eq!(last.0, id);
+            assert_eq!(last.1.state, State::Cancelled);
         });
     }
 

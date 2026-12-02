@@ -89,7 +89,7 @@ pub struct Bridge {
     local_mimes: RefCell<Vec<String>>,
     local_files: RefCell<LocalFiles>,
     local_generation: Cell<u64>,
-    remote: RefCell<RemoteOffer>,
+    remote: Rc<RefCell<RemoteOffer>>,
 }
 
 impl Bridge {
@@ -106,7 +106,7 @@ impl Bridge {
             local_mimes: RefCell::default(),
             local_files: RefCell::default(),
             local_generation: Cell::new(0),
-            remote: RefCell::default(),
+            remote: Rc::default(),
         }
     }
 
@@ -247,6 +247,10 @@ impl Bridge {
         sink: mpsc::Sender<Bytes>,
         result: oneshot::Sender<Result<(), String>>,
     ) {
+        if self.remote.borrow().serial != serial {
+            let _ = result.send(Err("the offer was replaced".into()));
+            return;
+        }
         let transfers = self.transfers.clone();
         if !is_file_mime(&mime_type) {
             self.jobs
@@ -258,18 +262,15 @@ impl Bridge {
                             meter.wrap(sink),
                             Some(MAX_ITEM),
                         )
-                        .await;
+                        .await
+                        .map(|_| ());
                     let _ = result.send(r.as_ref().map(|_| ()).map_err(|e| e.to_string()));
-                    r.map(|_| ())
+                    r
                 });
             return;
         }
         let (files, spooled, spool) = {
             let mut remote = self.remote.borrow_mut();
-            if remote.serial != serial {
-                let _ = result.send(Err("the offer was replaced".into()));
-                return;
-            }
             if remote.files.is_empty() {
                 let _ = result.send(Err("no files offered".into()));
                 return;
@@ -487,6 +488,40 @@ mod tests {
                 status_rx.try_recv().unwrap(),
                 Status::ClipboardRead { generation: 7, .. }
             ));
+        });
+    }
+
+    #[test]
+    fn a_paste_of_a_replaced_offer_fails_without_a_fetch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let (out, mut rx) = outbound_channel();
+            let (status_tx, _status_rx) = std::sync::mpsc::channel();
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
+            for serial in [1, 2] {
+                bridge.on_peer_msg(
+                    ClipboardMsg::Offer {
+                        serial,
+                        mime_types: vec!["text/plain".into()],
+                        files: Vec::new(),
+                    },
+                    Bytes::new(),
+                );
+            }
+            let (sink, _chunks) = mpsc::channel(2);
+            let (result, outcome) = oneshot::channel();
+            bridge.on_ui(ToWorker::Fetch {
+                mime_type: "text/plain".into(),
+                serial: 1,
+                sink,
+                result,
+            });
+            assert_eq!(outcome.await.unwrap(), Err("the offer was replaced".into()));
+            let sent = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await;
+            assert!(sent.is_err(), "a replaced offer was fetched: {sent:?}");
         });
     }
 

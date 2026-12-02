@@ -50,6 +50,13 @@ pub const TEXT_MIMES: &[&str] = &[
 pub const URI_LIST_MIME: &str = "text/uri-list";
 pub const GNOME_FILES_MIME: &str = "x-special/gnome-copied-files";
 pub const FILE_MIMES: &[&str] = &[URI_LIST_MIME, GNOME_FILES_MIME];
+/// Marks a selection set by a gliff clipboard bridge (it is the marker
+/// `hypr_input` puts on its own selections). It names no data and is never
+/// forwarded; a selection that lists it is a bridge's copy of a peer's item,
+/// not a local copy, and offering it back would echo the item between peers.
+pub const OWN_SOURCE_MIME: &str = "application/x-hypr-input-source";
+/// Set by password managers on a secret; such a selection is never offered.
+pub const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
 
 /// X11 selection atoms that name no data; some apps still advertise them.
 const NON_DATA_TARGETS: &[&str] = &[
@@ -127,6 +134,7 @@ pub fn forwardable_mimes(offered: &[String]) -> Vec<String> {
         if m.is_empty()
             || NON_DATA_TARGETS.contains(&m)
             || FILE_MIMES.contains(&m)
+            || m == OWN_SOURCE_MIME
             || m.contains(char::is_whitespace)
         {
             continue;
@@ -143,6 +151,11 @@ pub fn forwardable_mimes(offered: &[String]) -> Vec<String> {
         out.splice(0..0, TEXT_MIMES.iter().map(|m| m.to_string()));
     }
     out
+}
+
+/// Whether a selection offering `mimes` is marked as a secret.
+pub fn is_sensitive(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| m == PASSWORD_HINT_MIME)
 }
 
 pub fn is_text_mime(mime: &str) -> bool {
@@ -455,6 +468,7 @@ mod tests {
             "image/png",
             "UTF8_STRING",
             "x-special/gnome-copied-files",
+            OWN_SOURCE_MIME,
             "text/html",
         ]);
         let got = forwardable_mimes(&offered);
@@ -462,6 +476,20 @@ mod tests {
         expected.extend(strs(&["image/png", "text/html"]));
         assert_eq!(got, expected);
         assert!(forwardable_mimes(&strs(&["TIMESTAMP", "text/uri-list"])).is_empty());
+    }
+
+    #[test]
+    fn the_bridge_marker_is_never_forwarded() {
+        assert_eq!(
+            forwardable_mimes(&strs(&[OWN_SOURCE_MIME])),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_password_manager_hint_marks_a_selection_sensitive() {
+        assert!(is_sensitive(&strs(&["text/plain", PASSWORD_HINT_MIME])));
+        assert!(!is_sensitive(&strs(&["text/plain"])));
     }
 
     #[test]
