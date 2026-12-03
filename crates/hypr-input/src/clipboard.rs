@@ -42,7 +42,10 @@ pub const OWN_SOURCE_MIME: &str = "application/x-hypr-input-source";
 pub enum ClipboardEvent {
     /// The compositor's selection changed and offers these mime types (empty
     /// when it was cleared). Read one with [`Clipboard::receive`].
-    Selection { mime_types: Vec<String> },
+    Selection {
+        generation: u64,
+        mime_types: Vec<String>,
+    },
     /// An application pastes from the selection set with [`Clipboard::offer`]:
     /// write the item in `mime_type` to `fd` and close it.
     Paste { mime_type: String, fd: OwnedFd },
@@ -51,7 +54,11 @@ pub enum ClipboardEvent {
 pub type ClipboardSink = Box<dyn FnMut(ClipboardEvent) + Send>;
 
 enum Cmd {
-    Offer(Vec<String>),
+    Offer {
+        mime_types: Vec<String>,
+        seen: Option<u32>,
+        installed: Option<mpsc::Sender<bool>>,
+    },
     Receive {
         mime_type: String,
         reply: mpsc::Sender<Result<OwnedFd>>,
@@ -83,7 +90,24 @@ impl Clipboard {
     /// arrives as [`ClipboardEvent::Paste`]. An empty list withdraws our
     /// selection if we still hold it.
     pub fn offer(&self, mime_types: Vec<String>) {
-        let _ = self.cmd.send(Cmd::Offer(mime_types));
+        let _ = self.cmd.send(Cmd::Offer {
+            mime_types,
+            seen: None,
+            installed: None,
+        });
+    }
+
+    /// Check the host generation and replace its selection on the same thread.
+    pub fn offer_if_current(&self, mime_types: Vec<String>, seen: Option<u32>) -> bool {
+        let (tx, rx) = mpsc::channel();
+        self.cmd
+            .send(Cmd::Offer {
+                mime_types,
+                seen,
+                installed: Some(tx),
+            })
+            .is_ok()
+            && rx.recv().unwrap_or(false)
     }
 
     /// Ask the current selection's owner for `mime_type`; the returned pipe
@@ -121,6 +145,9 @@ struct State {
     current: Option<ExtDataControlOfferV1>,
     our_source: Option<ExtDataControlSourceV1>,
     echo: EchoGuard,
+    selection: HostSelection,
+    pending_set: u64,
+    deferred_selection: Option<Vec<String>>,
     quit: bool,
 }
 
@@ -167,6 +194,9 @@ fn run(
         current: None,
         our_source: None,
         echo: EchoGuard::default(),
+        selection: HostSelection::default(),
+        pending_set: 0,
+        deferred_selection: None,
         quit: false,
     };
     std::mem::swap(&mut state.sink, sink);
@@ -187,8 +217,23 @@ impl LoopState for State {
 
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Offer(mimes) if mimes.is_empty() => self.withdraw(),
-            Cmd::Offer(mimes) => self.set_selection(mimes),
+            Cmd::Offer {
+                mime_types,
+                seen,
+                installed,
+            } => {
+                let accepted = self.selection.accepts(seen);
+                if accepted {
+                    if mime_types.is_empty() {
+                        self.withdraw();
+                    } else {
+                        self.set_selection(mime_types);
+                    }
+                }
+                if let Some(reply) = installed {
+                    let _ = reply.send(accepted);
+                }
+            }
             Cmd::Receive { mime_type, reply } => {
                 let _ = reply.send(self.receive(&mime_type));
             }
@@ -215,6 +260,10 @@ impl State {
         src.offer(OWN_SOURCE_MIME.to_string());
         if let Some(device) = &self.device {
             device.set_selection(Some(&src));
+            // A host change already in the Wayland socket may precede our
+            // replacement. Publish only the selection that survives the sync.
+            self.pending_set += 1;
+            self.conn.display().sync(&self.qh, SelectionSet);
         }
         // The old source goes only once it is replaced: destroying the
         // current selection's source clears the selection first.
@@ -273,9 +322,21 @@ impl State {
             .and_then(|o| self.offers.get(o))
             .cloned()
             .unwrap_or_default();
-        if !self.echo.is_echo(&mimes) {
-            (self.sink)(ClipboardEvent::Selection { mime_types: mimes });
+        if self.echo.is_echo(&mimes) {
+            self.deferred_selection = None;
+        } else if self.pending_set > 0 {
+            self.deferred_selection = Some(mimes);
+        } else {
+            self.publish_selection(mimes);
         }
+    }
+
+    fn publish_selection(&mut self, mime_types: Vec<String>) {
+        self.selection.changed(mime_types.is_empty());
+        (self.sink)(ClipboardEvent::Selection {
+            generation: self.selection.generation,
+            mime_types,
+        });
     }
 
     fn clear_offers(&mut self) {
@@ -283,6 +344,45 @@ impl State {
             off.destroy();
         }
         self.current = None;
+    }
+}
+
+#[derive(Default)]
+struct HostSelection {
+    generation: u64,
+    has_data: bool,
+}
+
+impl HostSelection {
+    fn changed(&mut self, empty: bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.has_data = !empty;
+    }
+
+    fn accepts(&self, seen: Option<u32>) -> bool {
+        !self.has_data || seen.is_none_or(|serial| serial == self.generation as u32)
+    }
+}
+
+struct SelectionSet;
+
+impl Dispatch<WlCallback, SelectionSet> for State {
+    fn event(
+        s: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &SelectionSet,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            s.pending_set -= 1;
+            if s.pending_set == 0 {
+                if let Some(mimes) = s.deferred_selection.take() {
+                    s.publish_selection(mimes);
+                }
+            }
+        }
     }
 }
 
@@ -447,6 +547,18 @@ delegate_noop!(State: ExtDataControlManagerV1);
 #[cfg(test)]
 mod tests {
     use super::{EchoGuard, OWN_SOURCE_MIME};
+
+    #[test]
+    fn a_host_change_waiting_in_the_bridge_queue_already_owns_the_selection() {
+        let mut host = super::HostSelection::default();
+        let last_delivered = host.generation as u32;
+        host.changed(false);
+        assert!(!host.accepts(Some(last_delivered)));
+        assert!(host.accepts(Some(host.generation as u32)));
+        assert!(host.accepts(None));
+        host.changed(true);
+        assert!(host.accepts(Some(last_delivered)));
+    }
 
     fn mimes(list: &[&str]) -> Vec<String> {
         list.iter().map(|m| m.to_string()).collect()

@@ -1018,6 +1018,38 @@ mod tests {
         assert!(minicbor::to_vec(&offer).unwrap().len() <= crate::frame::MAX_FRAME_BODY);
     }
 
+    #[test]
+    fn clipboard_offers_interoperate_with_three_field_peers() {
+        // Old client offer (tag 8) and old server offer (tag 5):
+        // serial 7, one MIME string, no files.
+        #[derive(Debug, PartialEq, Decode)]
+        enum OldMessage {
+            #[n(8)]
+            ClientOffer(#[n(0)] u32, #[n(1)] Vec<String>, #[n(2)] Vec<ClipboardFile>),
+            #[n(5)]
+            ServerOffer(#[n(0)] u32, #[n(1)] Vec<String>, #[n(2)] Vec<ClipboardFile>),
+        }
+        macro_rules! check {
+            ($tag:literal, $msg:ident, $old:ident) => {{
+                let old_bytes = [0x82, $tag, 0x83, 7, 0x81, 0x61, b'x', 0x80];
+                let offer = |seen_server| $msg::ClipboardOffer {
+                    serial: 7,
+                    mime_types: vec!["x".into()],
+                    files: vec![],
+                    seen_server,
+                };
+                assert_eq!(minicbor::decode::<$msg>(&old_bytes).unwrap(), offer(None));
+                let new_bytes = minicbor::to_vec(offer(Some(3))).unwrap();
+                assert_eq!(
+                    minicbor::decode::<OldMessage>(&new_bytes).unwrap(),
+                    OldMessage::$old(7, vec!["x".into()], vec![])
+                );
+            }};
+        }
+        check!(8, ClientMsg, ClientOffer);
+        check!(5, ServerMsg, ServerOffer);
+    }
+
     /// The shape every new field takes: an optional enum appended last.
     #[derive(Debug, PartialEq, Encode, Decode)]
     struct Grown {

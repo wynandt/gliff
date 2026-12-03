@@ -85,18 +85,7 @@ impl Bridge {
                 mime_types,
                 files,
                 seen_server,
-            }) => {
-                // Crossing offers must leave one original owner. The host's
-                // selection already travels to the client, so keep it here.
-                // An empty host selection has no owner to preserve. This
-                // also lets an existing client selection seed a fresh session.
-                let local = self.local.borrow();
-                if local.mime_types.is_empty()
-                    || seen_server.is_none_or(|seen| seen == local.serial)
-                {
-                    self.on_remote_offer(serial, mime_types, files);
-                }
-            }
+            }) => self.on_remote_offer(serial, seen_server, mime_types, files),
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
             None => {}
         }
@@ -105,13 +94,26 @@ impl Bridge {
     /// An event from the compositor's clipboard thread.
     pub fn on_compositor_event(&self, ev: ClipboardEvent) {
         match ev {
-            ClipboardEvent::Selection { mime_types } => self.on_selection(mime_types),
+            ClipboardEvent::Selection {
+                generation,
+                mime_types,
+            } => self.on_selection(generation, mime_types),
             ClipboardEvent::Paste { mime_type, fd } => self.on_paste(mime_type, fd),
         }
     }
 
-    fn on_remote_offer(&self, serial: u32, mime_types: Vec<String>, files: Vec<ClipboardFile>) {
+    fn on_remote_offer(
+        &self,
+        serial: u32,
+        seen_server: Option<u32>,
+        mime_types: Vec<String>,
+        files: Vec<ClipboardFile>,
+    ) {
         let advertise = local_mimes_for_offer(&mime_types, !files.is_empty());
+        let Some(c) = &self.compositor else { return };
+        if !c.offer_if_current(advertise, seen_server) {
+            return;
+        }
         let previous = std::mem::replace(
             &mut *self.remote.borrow_mut(),
             RemoteOffer {
@@ -122,9 +124,6 @@ impl Bridge {
         );
         if let Some(spool) = previous.spool {
             retire(spool);
-        }
-        if let Some(c) = &self.compositor {
-            c.offer(advertise);
         }
     }
 
@@ -178,8 +177,7 @@ impl Bridge {
         }
     }
 
-    fn on_selection(&self, mime_types: Vec<String>) {
-        let gen = self.selection_gen.get() + 1;
+    fn on_selection(&self, gen: u64, mime_types: Vec<String>) {
         self.selection_gen.set(gen);
         {
             let mut local = self.local.borrow_mut();
@@ -313,44 +311,5 @@ async fn local_files_from_pipe(fd: OwnedFd) -> LocalFiles {
             LocalFiles::default()
         }
         Err(_) => LocalFiles::default(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gliff_transport::clipboard::Side;
-
-    #[test]
-    fn a_crossed_client_offer_preserves_the_host_selection() {
-        let (out, _received) = tokio::sync::mpsc::channel(8);
-        let bridge = Bridge::new(
-            Transfers::new(out, Side::Server),
-            Jobs::new(|_, _| {}),
-            None,
-        );
-        bridge.local.borrow_mut().serial = 2;
-        bridge
-            .local
-            .borrow_mut()
-            .mime_types
-            .push("text/plain".into());
-        let offer = |serial, seen_server| {
-            bridge.on_peer_msg(
-                ClipboardMsg::Offer {
-                    serial,
-                    seen_server,
-                    mime_types: vec!["text/plain".into()],
-                    files: Vec::new(),
-                },
-                Bytes::new(),
-            );
-            bridge.remote.borrow().serial
-        };
-        assert_eq!(offer(5, Some(1)), 0);
-        assert_eq!(offer(6, Some(2)), 6);
-        assert_eq!(offer(7, None), 7);
-        bridge.local.borrow_mut().mime_types.clear();
-        assert_eq!(offer(8, Some(1)), 8);
     }
 }
