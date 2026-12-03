@@ -84,7 +84,19 @@ impl Bridge {
                 serial,
                 mime_types,
                 files,
-            }) => self.on_remote_offer(serial, mime_types, files),
+                seen_server,
+            }) => {
+                // Crossing offers must leave one original owner. The host's
+                // selection already travels to the client, so keep it here.
+                // An empty host selection has no owner to preserve. This
+                // also lets an existing client selection seed a fresh session.
+                let local = self.local.borrow();
+                if local.mime_types.is_empty()
+                    || seen_server.is_none_or(|seen| seen == local.serial)
+                {
+                    self.on_remote_offer(serial, mime_types, files);
+                }
+            }
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
             None => {}
         }
@@ -205,6 +217,7 @@ impl Bridge {
             let _ = transfers
                 .send(ClipboardMsg::Offer {
                     serial: gen as u32,
+                    seen_server: None,
                     mime_types: offered,
                     files: entries,
                 })
@@ -300,5 +313,44 @@ async fn local_files_from_pipe(fd: OwnedFd) -> LocalFiles {
             LocalFiles::default()
         }
         Err(_) => LocalFiles::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gliff_transport::clipboard::Side;
+
+    #[test]
+    fn a_crossed_client_offer_preserves_the_host_selection() {
+        let (out, _received) = tokio::sync::mpsc::channel(8);
+        let bridge = Bridge::new(
+            Transfers::new(out, Side::Server),
+            Jobs::new(|_, _| {}),
+            None,
+        );
+        bridge.local.borrow_mut().serial = 2;
+        bridge
+            .local
+            .borrow_mut()
+            .mime_types
+            .push("text/plain".into());
+        let offer = |serial, seen_server| {
+            bridge.on_peer_msg(
+                ClipboardMsg::Offer {
+                    serial,
+                    seen_server,
+                    mime_types: vec!["text/plain".into()],
+                    files: Vec::new(),
+                },
+                Bytes::new(),
+            );
+            bridge.remote.borrow().serial
+        };
+        assert_eq!(offer(5, Some(1)), 0);
+        assert_eq!(offer(6, Some(2)), 6);
+        assert_eq!(offer(7, None), 7);
+        bridge.local.borrow_mut().mime_types.clear();
+        assert_eq!(offer(8, Some(1)), 8);
     }
 }

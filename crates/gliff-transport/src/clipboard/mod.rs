@@ -42,6 +42,7 @@ pub fn outbound_channel() -> (Outbound, mpsc::Receiver<(ClipboardMsg, Bytes)>) {
 pub enum Event {
     Offer {
         serial: u32,
+        seen_server: Option<u32>,
         mime_types: Vec<String>,
         files: Vec<ClipboardFile>,
     },
@@ -210,11 +211,13 @@ impl Transfers {
         match msg {
             ClipboardMsg::Offer {
                 serial,
+                seen_server,
                 mime_types,
                 files,
             } => {
                 return Some(Event::Offer {
                     serial,
+                    seen_server,
                     mime_types,
                     files,
                 })

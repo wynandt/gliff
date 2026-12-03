@@ -720,7 +720,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                         let mut mime_types: Vec<String> = Vec::new();
                         if send_clip.is_some() { mime_types.extend(TEXT_MIMES.iter().map(|m| m.to_string())); }
                         if send_file.is_some() { mime_types.push(OCTET.into()); }
-                        writer.write_msg(&ClientMsg::ClipboardOffer { serial: 1, mime_types, files: send_files.entries.clone() }).await?;
+                        writer.write_msg(&ClientMsg::ClipboardOffer { serial: 1, seen_server: None, mime_types, files: send_files.entries.clone() }).await?;
                     }
                 }
                 ServerMsg::StreamConfig { width, height, chroma: c, scale_milli, .. } => {
@@ -735,7 +735,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                 }
                 ServerMsg::CursorShape { argb_len, .. } => { let _ = reader.read_payload(argb_len).await?; }
                 // The server offers its selection; ask for one item and keep it once complete.
-                ServerMsg::ClipboardOffer { serial, mime_types, files } => {
+                ServerMsg::ClipboardOffer { serial, mime_types, files, .. } => {
                     recv_serial = serial;
                     eprintln!("  server offers {mime_types:?} and {} file entries", files.len());
                     let want = if recv_file.is_some() && mime_types.iter().any(|m| m == OCTET) { Some(OCTET) }

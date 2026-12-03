@@ -245,6 +245,9 @@ pub enum ClientMsg {
         mime_types: Vec<String>,
         #[n(2)]
         files: Vec<ClipboardFile>,
+        /// Latest server selection processed by the client UI. Older clients omit it.
+        #[n(3)]
+        seen_server: Option<u32>,
     },
     #[n(9)]
     ClipboardRequest {
@@ -404,6 +407,9 @@ pub enum ServerMsg {
         mime_types: Vec<String>,
         #[n(2)]
         files: Vec<ClipboardFile>,
+        /// Latest server selection processed by the client UI. Older clients omit it.
+        #[n(3)]
+        seen_server: Option<u32>,
     },
     #[n(6)]
     ClipboardRequest {
@@ -514,10 +520,12 @@ macro_rules! clipboard_bridge {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     } => $msg::ClipboardOffer {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     },
                     ClipboardMsg::Request { id, serial, item } => {
                         $msg::ClipboardRequest { id, serial, item }
@@ -547,10 +555,12 @@ macro_rules! clipboard_bridge {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     } => ClipboardMsg::Offer {
                         serial,
                         mime_types,
                         files,
+                        seen_server,
                     },
                     $msg::ClipboardRequest { id, serial, item } => {
                         ClipboardMsg::Request { id, serial, item }
@@ -641,6 +651,7 @@ mod tests {
         let msgs = vec![
             ClipboardMsg::Offer {
                 serial: 4,
+                seen_server: Some(3),
                 mime_types: vec!["image/png".into()],
                 files: vec![ClipboardFile {
                     path: "a/b.txt".into(),
@@ -990,6 +1001,7 @@ mod tests {
         use crate::clipboard::{MAX_FILE_ENTRIES, MAX_FILE_PATH_BYTES};
         let path_len = MAX_FILE_PATH_BYTES / MAX_FILE_ENTRIES;
         let offer = ClientMsg::ClipboardOffer {
+            seen_server: Some(u32::MAX),
             serial: u32::MAX,
             mime_types: crate::clipboard::TEXT_MIMES
                 .iter()
