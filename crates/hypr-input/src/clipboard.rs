@@ -38,6 +38,10 @@ use hypr_wl::{LoopState, Outputs, Seat, Target};
 /// copy of the remote's item is not reported as new either.
 pub const OWN_SOURCE_MIME: &str = "application/x-hypr-input-source";
 
+/// Set by password managers on a secret; [`Clipboard::receive`] refuses any
+/// selection carrying it so a request racing a selection change cannot read it.
+pub const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
+
 #[derive(Debug)]
 pub enum ClipboardEvent {
     /// The compositor's selection changed and offers these mime types (empty
@@ -252,12 +256,7 @@ impl State {
             .as_ref()
             .ok_or_else(|| Error::Input("no selection".into()))?;
         let mimes = self.offers.get(off).map(Vec::as_slice).unwrap_or_default();
-        if is_own_selection(mimes) {
-            return Err(Error::Input("selection is our own".into()));
-        }
-        if !mimes.iter().any(|a| a == mime) {
-            return Err(Error::Input(format!("selection has no {mime}")));
-        }
+        check_readable(mimes, mime)?;
         let (read_fd, write_fd) =
             pipe2(OFlag::O_CLOEXEC).map_err(|e| Error::Input(e.to_string()))?;
         off.receive(mime.to_string(), write_fd.as_fd());
@@ -300,6 +299,23 @@ impl State {
 
 fn is_own_selection(mimes: &[String]) -> bool {
     mimes.iter().any(|m| m == OWN_SOURCE_MIME)
+}
+
+fn is_sensitive_selection(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| m == PASSWORD_HINT_MIME)
+}
+
+fn check_readable(mimes: &[String], mime: &str) -> Result<()> {
+    if is_own_selection(mimes) {
+        return Err(Error::Input("selection is our own".into()));
+    }
+    if is_sensitive_selection(mimes) {
+        return Err(Error::Input("selection is marked sensitive".into()));
+    }
+    if !mimes.iter().any(|a| a == mime) {
+        return Err(Error::Input(format!("selection has no {mime}")));
+    }
+    Ok(())
 }
 
 /// Tells the compositor's reports of our own changes from changes made by
@@ -466,7 +482,7 @@ delegate_noop!(State: ExtDataControlManagerV1);
 
 #[cfg(test)]
 mod tests {
-    use super::{EchoGuard, OWN_SOURCE_MIME};
+    use super::{check_readable, EchoGuard, OWN_SOURCE_MIME, PASSWORD_HINT_MIME};
 
     fn mimes(list: &[&str]) -> Vec<String> {
         list.iter().map(|m| m.to_string()).collect()
@@ -528,5 +544,13 @@ mod tests {
         guard.withdrawn();
         assert!(!guard.is_echo(&mimes(&["text/plain"])));
         assert!(guard.is_echo(&[]));
+    }
+
+    #[test]
+    fn a_sensitive_selection_cannot_be_read() {
+        let secret = mimes(&["text/plain", PASSWORD_HINT_MIME]);
+        assert!(check_readable(&secret, "text/plain").is_err());
+        let public = mimes(&["text/plain"]);
+        assert!(check_readable(&public, "text/plain").is_ok());
     }
 }

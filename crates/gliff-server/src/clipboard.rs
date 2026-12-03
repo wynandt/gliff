@@ -387,6 +387,10 @@ mod tests {
             gliff_proto::clipboard::OWN_SOURCE_MIME,
             hypr_input::OWN_SOURCE_MIME
         );
+        assert_eq!(
+            gliff_proto::clipboard::PASSWORD_HINT_MIME,
+            hypr_input::PASSWORD_HINT_MIME
+        );
     }
 
     #[test]
