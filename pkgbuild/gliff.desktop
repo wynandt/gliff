@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Gliff
-GenericName=Remote Desktop
+Name=Remote Desktop
+GenericName=Remote Desktop Client
 Comment=Remote-desktop a Hyprland session over SSH
 Exec=gliff
 Icon=gliff
 Terminal=false
 Categories=Network;RemoteAccess;
-Keywords=remote;desktop;ssh;hyprland;
+Keywords=remote;desktop;ssh;hyprland;gliff;
 StartupWMClass=gliff
