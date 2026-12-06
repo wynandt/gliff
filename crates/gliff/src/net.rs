@@ -685,7 +685,9 @@ where
     loop {
         let read = tokio::select! {
             read = reader.read_msg::<ServerMsg>() => read,
-            _ = &mut ui_gone => return Ok(()),
+            // Only the UI closing ends it here: the input task also drops its
+            // sender when a write fails, which the writes arm reports.
+            Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
             Some(z) = zoom_rx.recv() => {
                 if !zoom.want(z) {
                     continue;
