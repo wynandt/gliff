@@ -1699,11 +1699,15 @@ fn setup_output(
             _claim: None,
         });
     }
-    let present: Vec<String> = instance
-        .monitors()
-        .map(|mons| mons.into_iter().map(|m| m.name).collect())
-        .unwrap_or_default();
-    let (requested, claim) = claim_output_name(&instance.dir, &present)?;
+    // Not in the instance's directory: a new file there makes it the newest,
+    // which is how a session with no signature picks its compositor.
+    let locks = hypr_ipc::runtime_dir()?.join("gliff");
+    std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
+    let (requested, claim) = claim_output_name(&locks, &instance.signature, || {
+        instance
+            .monitors()
+            .map(|mons| mons.into_iter().map(|m| m.name).collect())
+    })?;
     let (wait, timed_out) = match instance.create_headless_output(&requested) {
         Ok(()) => (Duration::from_secs(1), None),
         Err(e) if creation_may_complete(&e) => {
@@ -1767,22 +1771,27 @@ fn setup_output(
 /// started alone always gets the same name, so a monitor rule can name the
 /// output, and a desktop that remembers screens by name, such as Omarchy
 /// giving each one its own workspaces, sees the same screen come back rather
-/// than a new one each time. The lock on `gliff-N.lock` in the instance's
-/// directory holds the name until the session ends, even one that crashes, so
-/// a session whose request times out can only ever find its own output.
-fn claim_output_name(dir: &Path, present: &[String]) -> Result<(String, std::fs::File)> {
+/// than a new one each time. The lock on `<signature>-gliff-N.lock` holds the
+/// name until the session ends, even one that crashes, so a session whose
+/// request times out can only ever find its own output.
+fn claim_output_name(
+    dir: &Path,
+    signature: &str,
+    mut monitors: impl FnMut() -> hypr_ipc::Result<Vec<String>>,
+) -> Result<(String, std::fs::File)> {
     for n in 1..=256 {
         let name = format!("gliff-{n}");
-        if present.contains(&name) {
-            continue;
-        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(format!("{name}.lock")))
+            .open(dir.join(format!("{signature}-{name}.lock")))
             .with_context(|| format!("claim headless output name {name}"))?;
-        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok() {
+        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        // Under the lock, so an output its last holder left behind is listed.
+        if !monitors()?.contains(&name) {
             return Ok((name, file));
         }
     }
@@ -2006,19 +2015,21 @@ mod tests {
     fn each_session_claims_the_lowest_name_no_one_holds() {
         let dir = std::env::temp_dir().join(format!("gliff-claim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (first, held) = claim_output_name(&dir, &["eDP-1".into()]).unwrap();
+        let none = || Ok(Vec::new());
+        let (first, held) = claim_output_name(&dir, "sig", || Ok(vec!["eDP-1".into()])).unwrap();
         assert_eq!(first, "gliff-1");
         // Held by a session whose output is not up yet.
-        let (second, _second) = claim_output_name(&dir, &[]).unwrap();
+        let (second, _second) = claim_output_name(&dir, "sig", none).unwrap();
         assert_eq!(second, "gliff-2");
         // Left behind by a session that crashed: in use, though no one holds it.
         drop(held);
-        let (third, _third) = claim_output_name(&dir, &["gliff-1".into()]).unwrap();
+        let (third, _third) =
+            claim_output_name(&dir, "sig", || Ok(vec!["gliff-1".into()])).unwrap();
         assert_eq!(third, "gliff-3");
         // Free again once both its output and its session are gone.
-        assert_eq!(claim_output_name(&dir, &[]).unwrap().0, "gliff-1");
+        assert_eq!(claim_output_name(&dir, "sig", none).unwrap().0, "gliff-1");
         for n in 1..=3 {
-            std::fs::remove_file(dir.join(format!("gliff-{n}.lock"))).unwrap();
+            std::fs::remove_file(dir.join(format!("sig-gliff-{n}.lock"))).unwrap();
         }
         std::fs::remove_dir(&dir).unwrap();
     }
