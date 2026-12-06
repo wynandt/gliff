@@ -1,8 +1,10 @@
 //! One client session: output setup, the capture/encode/send loop, and input.
 
+use std::future::Future;
 use std::ops::{ControlFlow, Deref, DerefMut};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,8 +16,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
-    OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_NO_CHROMA,
-    ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -71,15 +73,26 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-pub async fn run<R, W>(rd: R, wr: W, cfg: Config) -> Result<()>
+/// Serve one client until it leaves or `shutdown` resolves. On shutdown the
+/// client is told not to reconnect, and the session ends in order with `Ok`.
+pub async fn run<R, W, S>(rd: R, wr: W, cfg: Config, shutdown: S) -> Result<()>
 where
     R: AsyncRead + Unpin + 'static,
     W: AsyncWrite + Unpin + 'static,
+    S: Future<Output = ()>,
 {
+    let mut shutdown = std::pin::pin!(shutdown);
     let mut reader = Framed::new(rd);
     let mut writer = Framed::new(wr);
 
-    let (keymap, caps) = handshake(&mut reader, &mut writer).await?;
+    let (keymap, caps) = tokio::select! {
+        hello = handshake(&mut reader, &mut writer) => hello?,
+        () = &mut shutdown => {
+            tracing::info!("session ended by signal");
+            let _ = tokio::time::timeout(END_NOTICE_TIMEOUT, writer.write_msg(&ended_by_host())).await;
+            return Ok(());
+        }
+    };
     if !caps.codecs.contains(&Codec::H264) {
         writer
             .write_msg(&ServerMsg::error(
@@ -102,10 +115,16 @@ where
 
     let instance = report_setup(
         &mut writer,
+        shutdown.as_mut(),
         cfg.target.instance().context("find Hyprland instance"),
     )
     .await?;
-    let output = report_setup(&mut writer, setup_output(&instance, &cfg, &caps)).await?;
+    let output = report_setup(
+        &mut writer,
+        shutdown.as_mut(),
+        setup_output(&instance, &cfg, &caps),
+    )
+    .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
@@ -146,7 +165,7 @@ where
         ctl,
         settings,
         encoder,
-    } = report_setup(&mut writer, started).await?;
+    } = report_setup(&mut writer, shutdown.as_mut(), started).await?;
     // Pipelined behind HelloAck, never waited on: the Pong seeds the
     // round-trip estimate, usually before the first frame ack arrives.
     writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
@@ -168,6 +187,7 @@ where
     let allow_shm = !matches!(video, VideoTier::Gpu(_));
     let capturer = report_setup(
         &mut writer,
+        shutdown.as_mut(),
         start_capture(
             &cfg.target,
             &output.name,
@@ -180,7 +200,12 @@ where
     )
     .await?;
 
-    let input = report_setup(&mut writer, start_input(&cfg.target, &output.name, &keymap)).await?;
+    let input = report_setup(
+        &mut writer,
+        shutdown.as_mut(),
+        start_input(&cfg.target, &output.name, &keymap),
+    )
+    .await?;
     input.send(output.logical_extent()).ok();
     if output.is_headless() {
         // Focus follows the pointer, so put it on the new screen right away:
@@ -281,6 +306,15 @@ where
                     ControlFlow::Break(())
                 }
             },
+            // A signal during setup waits here too, so it also ends in order.
+            () = &mut shutdown => {
+                tracing::info!("session ended by signal");
+                session.writer.send(ended_by_host(), Vec::new());
+                if !session.writer.drain(&mut write_reports, END_NOTICE_TIMEOUT).await {
+                    tracing::warn!("cannot tell the client that the host ended the session");
+                }
+                ControlFlow::Break(())
+            }
             out = clip_out_rx.recv() => {
                 if let Some((msg, payload)) = out {
                     session.writer.send(ServerMsg::from(msg), vec![payload.to_vec()]);
@@ -368,18 +402,37 @@ where
     }
 }
 
+fn ended_by_host() -> ServerMsg {
+    ServerMsg::error(ERROR_ENDED_BY_HOST, "The host ended the session")
+}
+
 /// Pass a setup step's result through, first telling the client why the
 /// session cannot start when the step failed; otherwise all the client sees
-/// is the connection closing.
-async fn report_setup<T, W>(writer: &mut Framed<W>, step: Result<T>) -> Result<T>
+/// is the connection closing. A signal that arrived during setup is the
+/// reason given, so the client does not reconnect.
+async fn report_setup<T, W, S>(
+    writer: &mut Framed<W>,
+    shutdown: Pin<&mut S>,
+    step: Result<T>,
+) -> Result<T>
 where
     W: AsyncWrite + Unpin,
+    S: Future<Output = ()>,
 {
     if let Err(e) = &step {
+        // Yielding lets the runtime take in a signal setup kept it from seeing.
+        let ended = tokio::select! {
+            biased;
+            () = shutdown => true,
+            () = tokio::task::yield_now() => false,
+        };
+        let notice = if ended {
+            ended_by_host()
+        } else {
+            ServerMsg::error(ERROR_SETUP, format!("{e:#}"))
+        };
         // The session ends either way, so a failed write changes nothing.
-        let _ = writer
-            .write_msg(&ServerMsg::error(ERROR_SETUP, format!("{e:#}")))
-            .await;
+        let _ = writer.write_msg(&notice).await;
     }
     step
 }
@@ -507,6 +560,9 @@ const REFINE_EVERY: Duration = Duration::from_millis(200);
 /// A static screen produces no damage and so no first frame; after this
 /// long the capture is torn down and retried once with full damage.
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
+/// How long a session the host ends waits for the client to take the notice,
+/// so a dead link cannot hold the exit.
+const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
@@ -1913,6 +1969,24 @@ fn stream_limit(encoder: (u32, u32), caps: &ClientCaps) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_setup_failure_after_a_signal_reports_the_host_ending() {
+        for (signalled, code) in [(true, ERROR_ENDED_BY_HOST), (false, ERROR_SETUP)] {
+            let (socket, peer) = tokio::io::duplex(1024);
+            let shutdown = async move {
+                if !signalled {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut writer = Framed::new(socket);
+            let step: Result<()> = Err(anyhow::anyhow!("no output"));
+            let step = report_setup(&mut writer, std::pin::pin!(shutdown), step).await;
+            assert!(step.is_err());
+            let msg: ServerMsg = Framed::new(peer).read_msg().await.unwrap();
+            assert!(matches!(msg, ServerMsg::Error { code: c, .. } if c == code));
+        }
+    }
     #[test]
     fn slow_dpms_ipc_does_not_block_the_streaming_runtime() {
         let (started, ready) = std::sync::mpsc::channel();
