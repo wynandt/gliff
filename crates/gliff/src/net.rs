@@ -14,7 +14,7 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -377,15 +377,21 @@ enum VideoDecoder {
 }
 
 /// Open the GPU for decoding, or `None` for the CPU tier. In `Gpu` mode a
-/// machine without Vulkan compute or a VA-API H.264 decoder falls back to
-/// the CPU.
+/// machine without Vulkan compute or a VA-API H.264 decoder, or whose
+/// decoded pictures Vulkan cannot import, falls back to the CPU.
 fn open_gpu(mode: VideoMode) -> Option<Arc<Gpu>> {
     if mode == VideoMode::Cpu {
         tracing::info!("using the CPU video pipeline as requested");
         return None;
     }
     match Gpu::open(Some(&hypr_capture::render_node(None))) {
-        Ok(gpu) if gpu.can_decode() => Some(gpu),
+        Ok(gpu) if gpu.can_decode() => match gliff_vk::decode_import_supported(&gpu) {
+            Ok(_) => Some(gpu),
+            Err(e) => {
+                tracing::warn!(gpu = %gpu.name, error = %e, "Vulkan cannot import the decoder's pictures; falling back to the CPU pipeline");
+                None
+            }
+        },
         Ok(gpu) => {
             tracing::warn!(gpu = %gpu.name, "no VA-API H.264 decoder; falling back to the CPU pipeline");
             None
@@ -486,6 +492,7 @@ where
     // estimate is seeded ahead of the first frame ack.
     let mut got_ack = false;
     let mut headless = false;
+    let mut server_locks = false;
     let (mut cfg, pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -500,6 +507,7 @@ where
                     );
                 }
                 tracing::debug!(?features, "server features");
+                server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -606,6 +614,7 @@ where
                         ClientMsg::Keymap { keymap: text }
                     }
                     cmd = input.recv() => match cmd {
+                        Some(ToWorker::Send(ClientMsg::Locks { .. })) if !server_locks => continue,
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z);

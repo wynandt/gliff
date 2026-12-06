@@ -44,7 +44,7 @@ Repository (OPR)](https://github.com/omacom/omarchy-pkgs):
 omarchy pkg add gliff
 ```
 
-Then open **Gliff** from the app launcher, or run `gliff` in a terminal.
+Then open **Remote Omarchy** from the app launcher, or run `gliff` in a terminal.
 
 If your channel reports `target not found: gliff`, or you use Arch without
 OPR, build and install the package from source:
@@ -79,6 +79,12 @@ screen follows the window as you resize it, and is removed when you
 disconnect. On a private screen the remote pointer is drawn into the picture
 and the local one is hidden; `--show-local-pointer` keeps the local pointer
 too, which moves with no delay while the remote one trails it.
+
+A private screen is one more output of the remote's Hyprland session, not a
+separate session. Unlocking the lock screen through gliff unlocks the
+remote's own monitors as well, and connecting can turn those monitors back
+on. Anyone at the remote machine can then see the desktop and use its
+keyboard and mouse while you work.
 
 Every machine you connect to gets a tab in the title bar. Click a tab to
 connect to that machine, or to switch to it: each connection keeps running
