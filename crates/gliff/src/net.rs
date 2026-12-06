@@ -542,7 +542,7 @@ where
     // estimate is seeded ahead of the first frame ack.
     let mut got_ack = false;
     let mut headless = false;
-    let (mut cfg, pipeline) = loop {
+    let (mut cfg, mut pipeline) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
                 version,
@@ -590,7 +590,6 @@ where
         }
     };
     let mut decoder = new_decoder(&gpu, cfg.chroma, cfg.stream.0, cfg.stream.1)?;
-    let mut pipeline = pipeline;
     let mut video_label = tier_label(pipeline, &decoder);
     let _ = status.send(Status::Connected {
         video: video_label.clone(),
@@ -867,9 +866,6 @@ where
                             tracing::info!("first frame decoded");
                             logged_first = true;
                         }
-                        if matches!(frame, Frame::Dmabuf(_)) {
-                            fallback.gpu_decoded();
-                        }
                         // Latest-wins: a frame the full UI channel rejects
                         // waits in `undelivered` (superseding any drained
                         // one) and is retried at the drain cadence. The
@@ -880,6 +876,7 @@ where
                         let (stream, pic_view, pic_scale) =
                             in_decoder.pop_front().unwrap_or(cfg.geometry());
                         if matches!(frame, Frame::Dmabuf(_)) {
+                            fallback.gpu_decoded();
                             last_gpu_geometry = Some((stream, pic_view, pic_scale));
                         }
                         let picture = Picture {
