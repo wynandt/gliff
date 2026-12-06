@@ -257,13 +257,14 @@ Every crate with `unsafe` documents the safety requirements at each block.
   button over the video; the server, which has no window, posts a desktop
   notification with a progress bar and a Cancel action over
   `org.freedesktop.Notifications`. Cancel drops the fetch, which sends
-  `Abort`. A failed paste is always reported, however short. An `Abort`
-  from the peer before any data reached the sink is not a failure: it is
-  nearly always a refusal of an offer replaced or withdrawn under the
-  request, such as one a clipboard history reads as it changes. That paste
-  ends as cancelled, which is reported only once shown, so a prompt refusal
-  raises nothing; an `Abort` after data still fails, since the paste is
-  truncated.
+  `Abort`. A failed paste is always reported, however short, except in
+  two cases that end as cancelled: an `Abort` from the peer before any data
+  reached the sink, which is nearly always a refusal of an offer replaced or
+  withdrawn under the request (such as one a clipboard history reads as it
+  changes), and a pasting application that closed its pipe (for example a
+  clipboard watcher that timed out). Cancelled is reported only for a job
+  already on screen, so a prompt one raises nothing. An `Abort` after data
+  still fails, since the paste is truncated.
 
 ## Measurements
 

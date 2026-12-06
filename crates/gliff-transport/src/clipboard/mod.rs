@@ -66,6 +66,15 @@ pub enum TransferError {
     Io(#[from] io::Error),
 }
 
+impl TransferError {
+    /// Whether the pasting application closed its end (for example a clipboard
+    /// watcher that timed out) rather than the transfer failing. That needs no
+    /// error notification.
+    pub fn is_abandoned(&self) -> bool {
+        matches!(self, TransferError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe)
+    }
+}
+
 /// Destination of a fetched item.
 pub trait ChunkSink {
     fn write(&mut self, chunk: Bytes) -> impl std::future::Future<Output = io::Result<()>>;
