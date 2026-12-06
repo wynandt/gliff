@@ -720,7 +720,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                         let mut mime_types: Vec<String> = Vec::new();
                         if send_clip.is_some() { mime_types.extend(TEXT_MIMES.iter().map(|m| m.to_string())); }
                         if send_file.is_some() { mime_types.push(OCTET.into()); }
-                        writer.write_msg(&ClientMsg::ClipboardOffer { serial: 1, mime_types, files: send_files.entries.clone() }).await?;
+                        writer.write_msg(&ClientMsg::ClipboardOffer { serial: 1, seen_server: None, mime_types, files: send_files.entries.clone() }).await?;
                     }
                 }
                 ServerMsg::StreamConfig { width, height, chroma: c, scale_milli, .. } => {
@@ -735,7 +735,7 @@ fn serve_test(node: &std::path::Path, addr: &str, frames: usize, video: VideoMod
                 }
                 ServerMsg::CursorShape { argb_len, .. } => { let _ = reader.read_payload(argb_len).await?; }
                 // The server offers its selection; ask for one item and keep it once complete.
-                ServerMsg::ClipboardOffer { serial, mime_types, files } => {
+                ServerMsg::ClipboardOffer { serial, mime_types, files, .. } => {
                     recv_serial = serial;
                     eprintln!("  server offers {mime_types:?} and {} file entries", files.len());
                     let want = if recv_file.is_some() && mime_types.iter().any(|m| m == OCTET) { Some(OCTET) }
@@ -1241,6 +1241,18 @@ fn gpu_info(node: &std::path::Path) -> Result<()> {
         Ok(()) => status(true, "VA-API H.264 decode"),
         Err(e) => status(false, &format!("VA-API H.264 decode: {e}")),
     }
+    if gpu.can_decode() {
+        match gliff_vk::decode_import_supported(&gpu) {
+            Ok(modifier) => status(
+                true,
+                &format!("Vulkan imports the decoder's NV12 surface (modifier {modifier:#x})"),
+            ),
+            Err(e) => status(
+                false,
+                &format!("decoder NV12 import: {e}; the GPU decode tier is unavailable"),
+            ),
+        }
+    }
     Ok(())
 }
 
@@ -1305,6 +1317,11 @@ fn surfaces(node: &std::path::Path, width: u32, height: u32) -> Result<()> {
     use gliff_va::{Surface, UsageHint};
 
     let gpu = Gpu::open(Some(node))?;
+    // Only a VA-API encoder reads the split from a VA-API surface.
+    if let Err(e) = gpu.va_caps.can_encode() {
+        println!("  va-api H.264 encode: {e}; no VA-API surface to check, skipped");
+        return Ok(());
+    }
     let display = gpu.va.clone();
     let surface = Surface::new_nv12(&display, width, height, UsageHint::Encoder)?;
     let desc = surface.export()?;
