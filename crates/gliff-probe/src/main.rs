@@ -1116,7 +1116,7 @@ fn clipboard(target: &Target, set: Option<String>, secs: u64) -> Result<()> {
         println!("  watching selection for {secs}s");
         let mut got = false;
         while std::time::Instant::now() < deadline {
-            if let Ok(ClipboardEvent::Selection { mime_types, .. }) =
+            if let Ok(ClipboardEvent::Selection { mime_types }) =
                 rx.recv_timeout(std::time::Duration::from_millis(200))
             {
                 println!("  selection offers {mime_types:?}");
