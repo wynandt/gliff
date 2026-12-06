@@ -1317,6 +1317,11 @@ fn surfaces(node: &std::path::Path, width: u32, height: u32) -> Result<()> {
     use gliff_va::{Surface, UsageHint};
 
     let gpu = Gpu::open(Some(node))?;
+    // Only a VA-API encoder reads the split from a VA-API surface.
+    if let Err(e) = gpu.va_caps.can_encode() {
+        println!("  va-api H.264 encode: {e}; no VA-API surface to check, skipped");
+        return Ok(());
+    }
     let display = gpu.va.clone();
     let surface = Surface::new_nv12(&display, width, height, UsageHint::Encoder)?;
     let desc = surface.export()?;
