@@ -44,7 +44,7 @@ Repository (OPR)](https://github.com/omacom/omarchy-pkgs):
 omarchy pkg add gliff
 ```
 
-Then open **Gliff** from the app launcher, or run `gliff` in a terminal.
+Then open **Remote Omarchy** from the app launcher, or run `gliff` in a terminal.
 
 If your channel reports `target not found: gliff`, or you use Arch without
 OPR, build and install the package from source:
