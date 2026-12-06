@@ -1241,6 +1241,18 @@ fn gpu_info(node: &std::path::Path) -> Result<()> {
         Ok(()) => status(true, "VA-API H.264 decode"),
         Err(e) => status(false, &format!("VA-API H.264 decode: {e}")),
     }
+    if gpu.can_decode() {
+        match gliff_vk::decode_import_supported(&gpu) {
+            Ok(modifier) => status(
+                true,
+                &format!("Vulkan imports the decoder's NV12 surface (modifier {modifier:#x})"),
+            ),
+            Err(e) => status(
+                false,
+                &format!("decoder NV12 import: {e}; the GPU decode tier is unavailable"),
+            ),
+        }
+    }
     Ok(())
 }
 
