@@ -663,18 +663,7 @@ impl DecodeStream {
                 .dec
                 .surfaces()
                 .iter()
-                .map(|s| {
-                    let desc = s.export()?;
-                    match Image::import_nv12_planes(&self.gpu, &desc) {
-                        Ok(img) => Ok(img),
-                        Err(e) => {
-                            if desc.objects.len() == 2 && desc.planes.len() == 2 {
-                                tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
-                            }
-                            Image::import_nv12(&self.gpu, &desc, false)
-                        }
-                    }
-                })
+                .map(|s| import_decoded(&self.gpu, &s.export()?))
                 .collect::<Result<Vec<_>>>()?;
             self.generation = self.dec.generation();
         }
@@ -688,6 +677,30 @@ impl DecodeStream {
     fn last_image(&self) -> Option<&Image> {
         self.dec.last_output().and_then(|i| self.images.get(i))
     }
+}
+
+/// Import a decoder surface as each plane's own image, or else as one NV12
+/// image.
+fn import_decoded(gpu: &Arc<Gpu>, desc: &gliff_va::PrimeDescriptor) -> Result<Image> {
+    Image::import_nv12_planes(gpu, desc).or_else(|e| {
+        if desc.objects.len() == 2 && desc.planes.len() == 2 {
+            tracing::warn!(error = %e, "separate-plane import failed; trying the combined NV12 import");
+        }
+        Image::import_nv12(gpu, desc, false)
+    })
+}
+
+/// Import a decoder surface the way `Decoder` does, and return its modifier.
+/// A VA-API decoder on one GPU can hand over surfaces that Vulkan on another
+/// cannot import, so every decode fails.
+///
+/// # Errors
+/// When VA-API cannot create or export the surface, or Vulkan cannot import it.
+pub fn decode_import_supported(gpu: &Arc<Gpu>) -> Result<u64> {
+    let surface = gliff_va::Surface::new_nv12(&gpu.va, 640, 368, gliff_va::UsageHint::Decoder)?;
+    let desc = surface.export()?;
+    import_decoded(gpu, &desc)?;
+    Ok(desc.modifier)
 }
 
 /// A decoded picture of `extent` must hold every pixel of the `stream` size
