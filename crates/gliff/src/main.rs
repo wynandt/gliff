@@ -1212,7 +1212,7 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
         &reconnect_status(s.last_error.borrow().as_deref(), n),
     );
     if n > MAX_RETRIES {
-        s.gave_up.set(true);
+        give_up(&ui, &s);
         return;
     }
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
@@ -1220,6 +1220,15 @@ fn schedule_reconnect(ui: Rc<App>, s: Rc<Session>, generation: u64, error: Optio
             start_session(ui, s);
         }
     });
+}
+
+/// Stop reconnecting on our own. A fullscreen window would otherwise keep the
+/// whole screen on a dead stream; a short drop that reconnects leaves it be.
+fn give_up(ui: &App, s: &Rc<Session>) {
+    s.gave_up.set(true);
+    if is_active(ui, s) {
+        ui.window.unfullscreen();
+    }
 }
 
 /// Keep the latest failure visible while a new connection attempt runs.
@@ -1466,7 +1475,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     tracing::error!(machine = %s.name, error = %message, "incompatible server");
                     set_status(&ui, &s, &message);
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
                     return glib::ControlFlow::Break;
                 }
                 Status::EndedByHost(message) => {
@@ -1478,7 +1487,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                         "Disconnected by the host. Click the tab to reconnect.",
                     );
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
                     return glib::ControlFlow::Break;
                 }
                 Status::Closed => {
