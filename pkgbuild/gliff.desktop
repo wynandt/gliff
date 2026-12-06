@@ -2,7 +2,7 @@
 Type=Application
 Name=Remote Omarchy
 GenericName=Remote Desktop Client
-Comment=Remote-desktop a Hyprland session over SSH
+Comment=Remote-desktop another Omarchy machine over SSH
 Exec=gliff
 Icon=gliff
 Terminal=false
