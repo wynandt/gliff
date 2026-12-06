@@ -253,12 +253,12 @@ images arrive.
   output drops back to its default (1920x1080 at scale 1.25 on the machine
   that showed it) while the session still believes it set the client's size.
   Every captured frame then differs from the session's output size and the
-  client sees a black window on a live connection. When a headless frame does
-  not match, the server reads the output's mode back; if it is not the one the
-  session set, the server sets that mode again, and follows what the output
-  has if Hyprland keeps its own. A reload that leaves the size alone but
-  changes the scale produces no mismatched frame and is not detected until the
-  next resize.
+  client's picture stops updating on a live connection. When a headless frame
+  does not match, the server reads the output's mode back; if it is not the
+  one the session set, the server sets that mode again, and follows what the
+  output has if Hyprland keeps its own. A reload that leaves the size alone
+  but changes the scale produces no mismatched frame and goes unnoticed
+  until a client resize makes the server set a different mode.
 
 ## Hyprland with the Lua config (Omarchy)
 
