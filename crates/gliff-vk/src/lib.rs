@@ -26,9 +26,6 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-mod decode_import;
-pub use decode_import::decode_import_supported;
-
 pub mod compute;
 pub mod device;
 pub mod image;
@@ -39,4 +36,7 @@ mod vkenc;
 pub use device::{Gpu, VkEncodeInfo};
 pub use gliff_va::EncoderSettings;
 pub use image::{DmabufPlane, ExportedDmabuf};
-pub use pipeline::{split_into_surface, Decoder, DisplayFrame, EncodedFrame, Encoder, SurfacePath};
+pub use pipeline::{
+    decode_import_supported, split_into_surface, Decoder, DisplayFrame, EncodedFrame, Encoder,
+    SurfacePath,
+};
