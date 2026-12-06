@@ -99,7 +99,11 @@ that probe order, when a new generation fails:
 - **Packed headers.** iHD requires them and gliff always supplies them.
 - **The hand-off.** iHD exports NV12 with a Y-tiled or Tile4 modifier; ANV
   must import it with STORAGE for the direct path, else the copy path runs.
-  `gliff-probe surfaces` reports both.
+  `gliff-probe surfaces` reports both. On iHD it reads the surface back with
+  `vaDeriveImage`: on Panther Lake (xe, iHD 26.3.5) `vaGetImage` and
+  `vaPutImage` put the chroma plane 16 rows off the exported layout whenever
+  the height rounded up to 16 is not a multiple of 32 (such as 360, 720 and
+  900). Streaming uses neither.
 - **Slice data offset.** iHD reads `slice_data_bit_offset`; the value follows
   ffmpeg's convention (NAL header bits plus the unescaped header bits).
 - **Coded buffer status.** `VA_CODED_BUF_STATUS_*` bits are logged; a
