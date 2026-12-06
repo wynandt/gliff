@@ -142,8 +142,9 @@ impl KeyState {
 
     /// Lock or unlock Caps Lock and Num Lock, leaving the other modifiers
     /// and the layout alone. Returns the new `(depressed, latched, locked,
-    /// group)` when it changed.
-    pub fn set_locks(&mut self, caps: bool, num: bool) -> Option<(u32, u32, u32, u32)> {
+    /// group)`, to send even when unchanged here: Hyprland's
+    /// `numlock_by_default` locks Num Lock on a new virtual keyboard.
+    pub fn set_locks(&mut self, caps: bool, num: bool) -> (u32, u32, u32, u32) {
         let mut locked = self.state.serialize_mods(xkb::STATE_MODS_LOCKED);
         for (name, on) in [(xkb::MOD_NAME_CAPS, caps), (xkb::MOD_NAME_NUM, num)] {
             let index = self.keymap.mod_get_index(name);
@@ -164,13 +165,8 @@ impl KeyState {
             self.state.serialize_layout(xkb::STATE_LAYOUT_LATCHED),
             self.state.serialize_layout(xkb::STATE_LAYOUT_LOCKED),
         );
-        let mods = self.mods();
-        if mods != self.last_mods {
-            self.last_mods = mods;
-            Some(mods)
-        } else {
-            None
-        }
+        self.last_mods = self.mods();
+        self.last_mods
     }
 
     fn mods(&self) -> (u32, u32, u32, u32) {
@@ -245,9 +241,9 @@ mod tests {
         let num = 1 << ks.keymap.mod_get_index(xkb::MOD_NAME_NUM);
         let control = 1 << ks.keymap.mod_get_index(xkb::MOD_NAME_CTRL);
         ks.update(KEY_LEFTCTRL, true);
-        let mods = ks.set_locks(false, true).expect("num lock changes mods");
+        let mods = ks.set_locks(false, true);
         assert_eq!((mods.0, mods.2), (control, num));
-        assert_eq!(ks.set_locks(false, true), None);
+        assert_eq!(ks.set_locks(false, true), mods);
         ks.update(KEY_NUMLOCK, true);
         let mods = ks.update(KEY_NUMLOCK, false).expect("num lock release");
         assert_eq!(mods.2, 0);
@@ -268,9 +264,9 @@ mod tests {
             bit(&ks, "Mod5"),
         );
         ks.state.update_mask(0, 0, mod5, 0, 0, 1);
-        let mods = ks.set_locks(true, true).expect("both locks change mods");
+        let mods = ks.set_locks(true, true);
         assert_eq!((mods.2, mods.3), (caps | num | mod5, 1));
-        let mods = ks.set_locks(false, false).expect("clearing changes mods");
+        let mods = ks.set_locks(false, false);
         assert_eq!((mods.2, mods.3), (mod5, 1));
     }
 
