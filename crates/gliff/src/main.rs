@@ -105,6 +105,9 @@ struct App {
     /// The picture has the keyboard. Kept by its focus controller, since the
     /// window reports the new focus only after the enter handlers ran.
     video_focused: Cell<bool>,
+    /// System shortcuts are inhibited, or asked to be. GTK notifies
+    /// shortcuts-inhibited on every restore, so only a capture is restored.
+    capturing: Cell<bool>,
     /// A tab per machine, to the left of the address bar.
     tabs: gtk::Box,
     /// Expands into the address bar; hidden while the address bar shows.
@@ -420,6 +423,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         },
         capture_hinted: Cell::new(false),
         video_focused: Cell::new(false),
+        capturing: Cell::new(false),
         tabs,
         add_btn,
         add_revealer,
@@ -1770,7 +1774,12 @@ fn sync_capture(ui: &Rc<App>) {
     let Some(toplevel) = ui.window.surface().and_downcast::<gdk::Toplevel>() else {
         return;
     };
-    if !(ui.video_focused.get() && active(ui).is_some_and(|s| s.connected.get())) {
+    let capture = ui.video_focused.get() && active(ui).is_some_and(|s| s.connected.get());
+    if ui.capturing.replace(capture) == capture {
+        return;
+    }
+    if !capture {
+        tracing::debug!("restoring system shortcuts");
         toplevel.restore_system_shortcuts();
         return;
     }
@@ -2024,8 +2033,9 @@ fn install_input_handlers(
     }
     video.add_controller(scroll);
 
-    // While the video has focus, route system shortcuts (Super, Alt-Tab, ...)
-    // to the remote session instead of the local compositor.
+    // While the video has focus and the shown session is connected, route
+    // system shortcuts (Super, Alt-Tab, ...) to it instead of the local
+    // compositor; see sync_capture.
     // The compositor answers asynchronously, and may refuse.
     window.connect_realize(|window| {
         if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
@@ -2047,15 +2057,12 @@ fn install_input_handlers(
         });
     }
     {
-        let window = window.clone();
         let ui = ui.clone();
         focus.connect_leave(move |_| {
-            tracing::debug!("video unfocused; restoring system shortcuts");
+            tracing::debug!("video unfocused");
             ui.video_focused.set(false);
             release_pressed_keys(&ui);
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.restore_system_shortcuts();
-            }
+            sync_capture(&ui);
         });
     }
     video.add_controller(focus);
