@@ -1487,7 +1487,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                         "Disconnected by the host. Click the tab to reconnect.",
                     );
                     show_disconnected(&ui, &s);
-                    s.gave_up.set(true);
+                    give_up(&ui, &s);
                     return glib::ControlFlow::Break;
                 }
                 Status::Closed => {
