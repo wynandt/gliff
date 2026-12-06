@@ -205,7 +205,9 @@ impl Jobs {
         let Some(job) = removed else { return };
         let state = match outcome {
             Ok(()) => State::Done,
-            Err(TransferError::Stale) => State::Cancelled,
+            // The peer refused before anything reached the sink, almost always
+            // because its offer changed under the request: nothing was pasted.
+            Err(TransferError::Aborted) if job.meter.get() == 0 => State::Cancelled,
             Err(e) => State::Failed(e.to_string()),
         };
         if job.shown || matches!(state, State::Failed(_)) {
@@ -364,7 +366,7 @@ mod tests {
         run(async {
             tokio::time::pause();
             let (jobs, mut rx) = jobs();
-            jobs.run("x".into(), None, |_| async { Err(TransferError::Aborted) });
+            jobs.run("x".into(), None, |_| async { Err(TransferError::PeerGone) });
             let (_, p) = rx.recv().await.unwrap();
             assert!(matches!(p.state, State::Failed(_)), "{p:?}");
             assert_eq!(p.percent(), None);
@@ -372,18 +374,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_refusal_ends_as_cancelled() {
+    fn a_refusal_before_any_data_ends_as_cancelled() {
         run(async {
             tokio::time::pause();
             let (jobs, mut rx) = jobs();
             // A background read refused at once shows nothing at all.
-            jobs.run("x".into(), None, |_| async { Err(TransferError::Stale) });
+            jobs.run("x".into(), None, |_| async { Err(TransferError::Aborted) });
             tokio::time::sleep(QUIET * 2).await;
             assert!(rx.try_recv().is_err());
             // One the user already sees ends as cancelled, not failed.
             jobs.run("x".into(), None, |_| async {
                 tokio::time::sleep(QUIET * 2).await;
-                Err(TransferError::Stale)
+                Err(TransferError::Aborted)
             });
             let mut last = rx.recv().await.unwrap().1;
             while !last.is_final() {
