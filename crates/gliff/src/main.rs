@@ -1339,8 +1339,8 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     s.gave_up.set(false);
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
+                        send_locks(&ui, &s);
                     }
-                    send_locks(&ui, &s);
                     set_status(&ui, &s, "");
                     // Visible before the first per-second stats arrive.
                     set_stats(&ui, &s, &video);
