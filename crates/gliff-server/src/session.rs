@@ -269,6 +269,10 @@ where
             msg = msg_rx.recv() => match msg {
                 Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
                 Some(Inbound::Clipboard(msg, payload)) => {
+                    // A host copy already queued counts before a client offer that crossed it.
+                    while let Ok(ev) = clip_ev_rx.try_recv() {
+                        clipboard.on_compositor_event(ev);
+                    }
                     clipboard.on_peer_msg(msg, payload);
                     ControlFlow::Continue(())
                 }
@@ -623,6 +627,10 @@ impl Session {
                 self.inject(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
+            ClientMsg::Locks { caps, num } => {
+                tracing::debug!(caps, num, "client locks");
+                self.inject(InputCmd::SetLocks { caps, num })
+            }
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
