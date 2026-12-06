@@ -1420,8 +1420,9 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     mime_types,
                     files,
                 } => {
-                    if !ui.cli.no_clipboard && is_active(&ui, &s) {
-                        if let Some(tx) = s.input_tx.borrow().as_ref() {
+                    if let Some(tx) = s.input_tx.borrow().as_ref() {
+                        let _ = tx.send(clipboard::ToWorker::SawServerOffer(serial));
+                        if !ui.cli.no_clipboard && is_active(&ui, &s) {
                             clipboard_ui::set_remote_offer(tx, serial, mime_types, files);
                         }
                     }
