@@ -45,8 +45,8 @@ const MAX_ZOOMED_PIXELS: u64 = 7680 * 4320;
 const MAX_ZOOMED_SIDE: u32 = 8192;
 // Matches the cursor size the UI accepts (`remote_cursor`).
 const MAX_CURSOR: u32 = 1024;
-/// GPU decode errors in a row, before the GPU has decoded any picture, after
-/// which the session decodes on the CPU instead. Some drivers (NVIDIA's
+/// GPU decode errors on keyframes, before the GPU has decoded any picture,
+/// after which the session decodes on the CPU instead. Some drivers (NVIDIA's
 /// VA-API on NVDEC) list an H.264 decoder that cannot hand its pictures over,
 /// so every frame fails and the screen stays black.
 const GPU_FAILURES_BEFORE_CPU: u32 = 3;
@@ -55,7 +55,7 @@ const GPU_FAILURES_BEFORE_CPU: u32 = 3;
 /// to skip once it has.
 #[derive(Debug)]
 struct GpuFallback {
-    /// GPU decode errors so far, while the GPU has decoded nothing yet;
+    /// GPU errors on keyframes so far, while the GPU has decoded nothing yet;
     /// `None` once it has, which proves it works, or once it was given up.
     failures: Option<u32>,
     /// Set when the decoder was replaced mid-stream: frames that depend on
@@ -77,9 +77,11 @@ impl GpuFallback {
     }
 
     /// The GPU failed to decode a frame. True when the session should now
-    /// decode on the CPU; it then skips frames until a keyframe.
-    fn gpu_failed(&mut self) -> bool {
-        let Some(n) = self.failures.as_mut() else {
+    /// decode on the CPU; it then skips frames until a keyframe. Only a
+    /// keyframe counts: the frames in flight behind one that failed once
+    /// fail too, for want of their references, on a GPU that works.
+    fn gpu_failed(&mut self, keyframe: bool) -> bool {
+        let Some(n) = self.failures.as_mut().filter(|_| keyframe) else {
             return false;
         };
         *n += 1;
@@ -908,7 +910,8 @@ where
                         tracing::warn!(error = %e, "decode error; requesting keyframe");
                         in_decoder.clear();
                         let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
-                        if matches!(decoder, VideoDecoder::Gpu(_)) && fallback.gpu_failed() {
+                        if matches!(decoder, VideoDecoder::Gpu(_)) && fallback.gpu_failed(keyframe)
+                        {
                             tracing::warn!(
                                 failures = GPU_FAILURES_BEFORE_CPU,
                                 "the GPU decodes no frame; falling back to the CPU pipeline"
@@ -1086,20 +1089,31 @@ mod stream_tests {
     #[test]
     fn three_gpu_errors_before_a_picture_fall_back_to_the_cpu() {
         let mut f = GpuFallback::new();
-        assert!(!f.gpu_failed());
-        assert!(!f.gpu_failed());
-        assert!(f.gpu_failed());
+        assert!(!f.gpu_failed(true));
+        assert!(!f.gpu_failed(true));
+        assert!(f.gpu_failed(true));
         // Once given up, the GPU is not given up again.
-        assert!(!f.gpu_failed());
+        assert!(!f.gpu_failed(true));
+    }
+
+    #[test]
+    fn frames_behind_a_failed_keyframe_do_not_count() {
+        let mut f = GpuFallback::new();
+        assert!(!f.gpu_failed(true));
+        for _ in 0..10 {
+            assert!(!f.gpu_failed(false));
+        }
+        assert!(!f.gpu_failed(true));
+        assert!(f.gpu_failed(true));
     }
 
     #[test]
     fn a_gpu_picture_keeps_the_gpu_through_later_errors() {
         let mut f = GpuFallback::new();
-        assert!(!f.gpu_failed());
+        assert!(!f.gpu_failed(true));
         f.gpu_decoded();
         for _ in 0..10 {
-            assert!(!f.gpu_failed());
+            assert!(!f.gpu_failed(true));
         }
         assert!(!f.skip(false));
     }
@@ -1108,7 +1122,7 @@ mod stream_tests {
     fn after_falling_back_frames_are_skipped_until_a_keyframe() {
         let mut f = GpuFallback::new();
         assert!(!f.skip(false), "nothing is skipped before a fallback");
-        while !f.gpu_failed() {}
+        while !f.gpu_failed(true) {}
         assert!(f.skip(false));
         assert!(f.skip(false));
         assert!(!f.skip(true));
