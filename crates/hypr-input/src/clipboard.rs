@@ -6,7 +6,7 @@
 //! Every source we set carries [`OWN_SOURCE_MIME`], so a selection of ours is
 //! never reported back as new and never read back into itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -53,12 +53,14 @@ pub enum ClipboardEvent {
 
 pub type ClipboardSink = Box<dyn FnMut(ClipboardEvent) + Send>;
 
+struct Offer {
+    mime_types: Vec<String>,
+    seen: Option<u32>,
+    installed: Option<mpsc::Sender<bool>>,
+}
+
 enum Cmd {
-    Offer {
-        mime_types: Vec<String>,
-        seen: Option<u32>,
-        installed: Option<mpsc::Sender<bool>>,
-    },
+    Offer(Offer),
     Receive {
         mime_type: String,
         reply: mpsc::Sender<Result<OwnedFd>>,
@@ -90,22 +92,22 @@ impl Clipboard {
     /// arrives as [`ClipboardEvent::Paste`]. An empty list withdraws our
     /// selection if we still hold it.
     pub fn offer(&self, mime_types: Vec<String>) {
-        let _ = self.cmd.send(Cmd::Offer {
+        let _ = self.cmd.send(Cmd::Offer(Offer {
             mime_types,
             seen: None,
             installed: None,
-        });
+        }));
     }
 
     /// Check the host generation and replace its selection on the same thread.
     pub fn offer_if_current(&self, mime_types: Vec<String>, seen: Option<u32>) -> bool {
         let (tx, rx) = mpsc::channel();
         self.cmd
-            .send(Cmd::Offer {
+            .send(Cmd::Offer(Offer {
                 mime_types,
                 seen,
                 installed: Some(tx),
-            })
+            }))
             .is_ok()
             && rx.recv().unwrap_or(false)
     }
@@ -146,7 +148,8 @@ struct State {
     our_source: Option<ExtDataControlSourceV1>,
     echo: EchoGuard,
     selection: HostSelection,
-    pending_set: u64,
+    pending_set: bool,
+    offers_to_install: VecDeque<Offer>,
     deferred_selection: Option<Vec<String>>,
     quit: bool,
 }
@@ -195,7 +198,8 @@ fn run(
         our_source: None,
         echo: EchoGuard::default(),
         selection: HostSelection::default(),
-        pending_set: 0,
+        pending_set: false,
+        offers_to_install: VecDeque::new(),
         deferred_selection: None,
         quit: false,
     };
@@ -217,22 +221,9 @@ impl LoopState for State {
 
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Offer {
-                mime_types,
-                seen,
-                installed,
-            } => {
-                let accepted = self.selection.accepts(seen);
-                if accepted {
-                    if mime_types.is_empty() {
-                        self.withdraw();
-                    } else {
-                        self.set_selection(mime_types);
-                    }
-                }
-                if let Some(reply) = installed {
-                    let _ = reply.send(accepted);
-                }
+            Cmd::Offer(offer) => {
+                self.offers_to_install.push_back(offer);
+                self.install_offers();
             }
             Cmd::Receive { mime_type, reply } => {
                 let _ = reply.send(self.receive(&mime_type));
@@ -252,6 +243,27 @@ impl LoopState for State {
 }
 
 impl State {
+    // Once the compositor confirms our last set, we know whether a host
+    // selection observed during the roundtrip survived or was our set's echo.
+    fn install_offers(&mut self) {
+        while !self.pending_set {
+            let Some(offer) = self.offers_to_install.pop_front() else {
+                break;
+            };
+            let accepted = self.selection.accepts(offer.seen);
+            if accepted {
+                if offer.mime_types.is_empty() {
+                    self.withdraw();
+                } else {
+                    self.set_selection(offer.mime_types);
+                }
+            }
+            if let Some(reply) = offer.installed {
+                let _ = reply.send(accepted);
+            }
+        }
+    }
+
     fn set_selection(&mut self, mimes: Vec<String>) {
         let src = self.manager.create_data_source(&self.qh, ());
         for m in &mimes {
@@ -262,7 +274,7 @@ impl State {
             device.set_selection(Some(&src));
             // A host change already in the Wayland socket may precede our
             // replacement. Publish only the selection that survives the sync.
-            self.pending_set += 1;
+            self.pending_set = true;
             self.conn.display().sync(&self.qh, SelectionSet);
         }
         // The old source goes only once it is replaced: destroying the
@@ -322,9 +334,13 @@ impl State {
             .and_then(|o| self.offers.get(o))
             .cloned()
             .unwrap_or_default();
+        self.selection_changed(mimes);
+    }
+
+    fn selection_changed(&mut self, mimes: Vec<String>) {
         if self.echo.is_echo(&mimes) {
             self.deferred_selection = None;
-        } else if self.pending_set > 0 {
+        } else if self.pending_set {
             self.deferred_selection = Some(mimes);
         } else {
             self.publish_selection(mimes);
@@ -376,12 +392,11 @@ impl Dispatch<WlCallback, SelectionSet> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            s.pending_set -= 1;
-            if s.pending_set == 0 {
-                if let Some(mimes) = s.deferred_selection.take() {
-                    s.publish_selection(mimes);
-                }
+            s.pending_set = false;
+            if let Some(mimes) = s.deferred_selection.take() {
+                s.publish_selection(mimes);
             }
+            s.install_offers();
         }
     }
 }
@@ -558,6 +573,67 @@ mod tests {
         assert!(host.accepts(None));
         host.changed(true);
         assert!(host.accepts(Some(last_delivered)));
+    }
+
+    #[test]
+    fn client_copy_during_set_sync_uses_the_surviving_selection() {
+        use super::*;
+        use std::os::unix::net::UnixStream;
+
+        struct Registry;
+        delegate_noop!(Registry: WlRegistry);
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let registry_queue = conn.new_event_queue::<Registry>();
+        let registry = conn.display().get_registry(&registry_queue.handle(), ());
+        let queue = conn.new_event_queue::<State>();
+        let qh = queue.handle();
+        let manager: ExtDataControlManagerV1 = registry.bind(1, 1, &qh, ());
+        let seat: WlSeat = registry.bind(2, 1, &qh, ());
+        let device = manager.get_data_device(&seat, &qh, ());
+        let mut state = State {
+            sink: Box::new(|_| {}),
+            conn: conn.clone(),
+            qh: qh.clone(),
+            seat: Seat::default(),
+            outputs: Outputs::default(),
+            manager,
+            device: Some(device),
+            offers: HashMap::new(),
+            current: None,
+            our_source: None,
+            echo: EchoGuard::default(),
+            selection: HostSelection::default(),
+            pending_set: false,
+            offers_to_install: VecDeque::new(),
+            deferred_selection: None,
+            quit: false,
+        };
+        for superseded in [false, true] {
+            let seen = Some(state.selection.generation as u32);
+            state.set_selection(mimes(&["text/plain"]));
+            state.selection_changed(mimes(&["image/png"]));
+            let (installed, answer) = mpsc::channel();
+            state.on_cmd(Cmd::Offer(Offer {
+                mime_types: mimes(&["text/plain"]),
+                seen,
+                installed: Some(installed),
+            }));
+            assert!(matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            if superseded {
+                state.selection_changed(mimes(&[OWN_SOURCE_MIME]));
+            }
+            let callback = conn.display().sync(&qh, SelectionSet);
+            <State as Dispatch<WlCallback, SelectionSet>>::event(
+                &mut state,
+                &callback,
+                wl_callback::Event::Done { callback_data: 0 },
+                &SelectionSet,
+                &conn,
+                &qh,
+            );
+            assert_eq!(answer.try_recv().unwrap(), superseded);
+        }
     }
 
     fn mimes(list: &[&str]) -> Vec<String> {
