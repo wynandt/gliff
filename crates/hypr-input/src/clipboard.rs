@@ -56,7 +56,7 @@ pub type ClipboardSink = Box<dyn FnMut(ClipboardEvent) + Send>;
 struct Offer {
     mime_types: Vec<String>,
     seen: Option<u32>,
-    installed: Option<mpsc::Sender<bool>>,
+    installed: Option<mpsc::SyncSender<bool>>,
 }
 
 enum Cmd {
@@ -101,7 +101,7 @@ impl Clipboard {
 
     /// Check the host generation and replace its selection on the same thread.
     pub fn offer_if_current(&self, mime_types: Vec<String>, seen: Option<u32>) -> bool {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(0);
         self.cmd
             .send(Cmd::Offer(Offer {
                 mime_types,
@@ -109,7 +109,7 @@ impl Clipboard {
                 installed: Some(tx),
             }))
             .is_ok()
-            && rx.recv().unwrap_or(false)
+            && rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
     }
 
     /// Ask the current selection's owner for `mime_type`; the returned pipe
@@ -251,15 +251,19 @@ impl State {
                 break;
             };
             let accepted = self.selection.accepts(offer.seen);
+            // Commit only if the caller is still waiting. The zero-capacity
+            // reply channel cannot acknowledge an offer after it times out.
+            if let Some(reply) = offer.installed {
+                if reply.send(accepted).is_err() {
+                    continue;
+                }
+            }
             if accepted {
                 if offer.mime_types.is_empty() {
                     self.withdraw();
                 } else {
                     self.set_selection(offer.mime_types);
                 }
-            }
-            if let Some(reply) = offer.installed {
-                let _ = reply.send(accepted);
             }
         }
     }
@@ -609,11 +613,21 @@ mod tests {
             deferred_selection: None,
             quit: false,
         };
+        // The caller timed out before this command reached the clipboard thread.
+        let (installed, answer) = mpsc::sync_channel(0);
+        drop(answer);
+        state.on_cmd(Cmd::Offer(Offer {
+            mime_types: mimes(&["text/plain"]),
+            seen: Some(0),
+            installed: Some(installed),
+        }));
+        assert!(state.our_source.is_none());
+
         for superseded in [false, true] {
             let seen = Some(state.selection.generation as u32);
             state.set_selection(mimes(&["text/plain"]));
             state.selection_changed(mimes(&["image/png"]));
-            let (installed, answer) = mpsc::channel();
+            let (installed, answer) = mpsc::sync_channel(1);
             state.on_cmd(Cmd::Offer(Offer {
                 mime_types: mimes(&["text/plain"]),
                 seen,

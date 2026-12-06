@@ -407,7 +407,7 @@ pub enum ServerMsg {
         mime_types: Vec<String>,
         #[n(2)]
         files: Vec<ClipboardFile>,
-        /// Latest server selection processed by the client UI. Older clients omit it.
+        /// Reserved for symmetry with client offers. Servers leave it absent.
         #[n(3)]
         seen_server: Option<u32>,
     },
