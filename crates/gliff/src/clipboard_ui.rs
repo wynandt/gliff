@@ -20,8 +20,8 @@ use tokio::sync::mpsc::{Sender, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 
 use gliff_proto::clipboard::{
-    forwardable_mimes, is_file_mime, is_sensitive, local_mimes_for_offer, offers_files,
-    parse_uri_list, resolve_mime, CHUNK, OWN_SOURCE_MIME,
+    forwardable_mimes, is_file_mime, local_mimes_for_offer, offers_files, parse_uri_list,
+    resolve_mime, CHUNK,
 };
 use gliff_proto::ClipboardFile;
 use gliff_transport::clipboard::files::{list_files, LocalFiles};
@@ -40,23 +40,12 @@ fn clipboard() -> Option<gdk::Clipboard> {
     gdk::Display::default().map(|d| d.clipboard())
 }
 
+fn sensitive_selection(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| m == "x-kde-passwordManagerHint")
+}
+
 fn holds_remote_offer(cb: &gdk::Clipboard) -> bool {
     cb.content().is_some_and(|p| p.is::<RemoteProvider>())
-}
-
-/// Whether the clipboard holds a gliff bridge's copy of a peer's item: our
-/// own proxy, or a selection another gliff process set (a second window, or
-/// a gliff server on this machine).
-fn holds_bridged(cb: &gdk::Clipboard) -> bool {
-    holds_remote_offer(cb) || cb.formats().contain_mime_type(OWN_SOURCE_MIME)
-}
-
-fn mime_types(cb: &gdk::Clipboard) -> Vec<String> {
-    cb.formats()
-        .mime_types()
-        .iter()
-        .map(|m| m.to_string())
-        .collect()
 }
 
 type Senders = Rc<dyn Fn() -> Vec<UnboundedSender<ToWorker>>>;
@@ -89,8 +78,6 @@ pub struct LocalSelection {
     /// Bumped per offer so a slow file listing for a stale one is dropped,
     /// and a read for an offer the clipboard has since moved past is refused.
     selection_gen: Rc<Cell<u64>>,
-    /// Whether a bridge's selection held the clipboard at the last change.
-    held_bridged: Rc<Cell<bool>>,
 }
 
 impl LocalSelection {
@@ -102,7 +89,6 @@ impl LocalSelection {
             running: Rc::new(running),
             shown: Rc::new(shown),
             selection_gen: Rc::new(Cell::new(0)),
-            held_bridged: Rc::new(Cell::new(false)),
         }
     }
 
@@ -119,7 +105,7 @@ impl LocalSelection {
     pub fn reoffer(&self) {
         let gen = self.begin();
         if let Some(cb) = clipboard() {
-            if !holds_bridged(&cb) {
+            if !holds_remote_offer(&cb) {
                 self.read_formats(&cb, gen);
             }
         }
@@ -135,21 +121,11 @@ impl LocalSelection {
     }
 
     fn offer(&self, cb: &gdk::Clipboard) {
-        // Only a bridge's selection must not echo back; a copy from another
-        // gliff widget is a real local change.
-        let bridged = self.bridge_change(holds_bridged(cb), cb.formats().mime_types().is_empty());
-        if let Some(gen) = self.changed(bridged) {
+        // Only our own proxy for the server's offer must not echo back;
+        // a copy from another gliff widget is a real local change.
+        if let Some(gen) = self.changed(holds_remote_offer(cb)) {
             self.read_formats(cb, gen);
         }
-    }
-
-    /// Whether a change of the clipboard is a bridge's doing rather than a
-    /// copy: a bridge's selection took the clipboard, or one left it empty,
-    /// because we cleared our proxy or the compositor cancelled it. Offering
-    /// that empty selection would clear the server's clipboard for nothing.
-    fn bridge_change(&self, bridged: bool, empty: bool) -> bool {
-        let held = self.held_bridged.replace(bridged);
-        bridged || (held && empty)
     }
 
     /// Start a new offer, superseding any still being prepared.
@@ -164,10 +140,15 @@ impl LocalSelection {
             return;
         }
         let watch = self.clone();
-        let mimes = mime_types(cb);
+        let mimes: Vec<String> = cb
+            .formats()
+            .mime_types()
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
         let cb = cb.clone();
         glib::MainContext::default().spawn_local(async move {
-            let sensitive = is_sensitive(&mimes);
+            let sensitive = sensitive_selection(&mimes);
             let files = if !sensitive && offers_files(&mimes) {
                 local_files(&cb, &mimes).await
             } else {
@@ -255,87 +236,77 @@ async fn local_files(cb: &gdk::Clipboard, mimes: &[String]) -> LocalFiles {
 }
 
 /// Stream the local clipboard's `mime_type` into `reply` for the server;
-/// dropping `reply` marks the end. An error is sent as such. A bridge's
-/// selection is refused: reading the server's own offer would fetch the
-/// item back from the server, which would ask us for it again. `allowed` is
-/// asked when the read starts: a request queued before a tab switch or a new
-/// copy must not read what the clipboard holds now.
+/// dropping `reply` marks the end. An error is sent as such. The server's
+/// own offer is refused: reading it would fetch the item back from the
+/// server, which would ask us for it again. `allowed` is asked when the
+/// read starts: a request queued before a tab switch or a new copy must not
+/// read what the clipboard holds now.
 pub fn read_local(
     mime_type: String,
     reply: Sender<std::io::Result<Bytes>>,
     allowed: impl FnOnce() -> bool + 'static,
 ) {
     glib::MainContext::default().spawn_local(async move {
-        // The transfer drops its end of `reply` when it ends early: aborted,
-        // refused or out of time. The read stops with it, which cancels one
-        // the source never answers instead of leaving it pending.
-        tokio::select! {
-            biased;
-            _ = reply.closed() => {}
-            _ = read_into(&mime_type, &reply, allowed) => {}
-        }
-    });
-}
-
-async fn read_into(
-    mime_type: &str,
-    reply: &Sender<std::io::Result<Bytes>>,
-    allowed: impl FnOnce() -> bool,
-) {
-    if !allowed() {
-        let error = std::io::Error::other("clipboard offer was withdrawn");
-        let _ = reply.send(Err(error)).await;
-        return;
-    }
-    let Some(cb) = clipboard() else {
-        return;
-    };
-    if holds_bridged(&cb) {
-        let error = std::io::Error::other("clipboard holds a peer's offer");
-        let _ = reply.send(Err(error)).await;
-        return;
-    }
-    // A text request may name a flavour the local source does not
-    // advertise; any text flavour it does have will do.
-    let available = mime_types(&cb);
-    if is_sensitive(&available) {
-        let _ = reply
-            .send(Err(std::io::Error::other(
-                "clipboard selection is marked sensitive",
-            )))
-            .await;
-        return;
-    }
-    let Some(actual) = resolve_mime(mime_type, &available) else {
-        let error = std::io::Error::other(format!("clipboard has no {mime_type}"));
-        let _ = reply.send(Err(error)).await;
-        return;
-    };
-    let stream = match cb.read_future(&[actual], glib::Priority::DEFAULT).await {
-        Ok((stream, _)) => stream,
-        Err(e) => {
-            let _ = reply.send(Err(std::io::Error::other(e.to_string()))).await;
+        if !allowed() {
+            let error = std::io::Error::other("clipboard offer was withdrawn");
+            let _ = reply.send(Err(error)).await;
             return;
         }
-    };
-    loop {
-        match stream
-            .read_bytes_future(CHUNK, glib::Priority::DEFAULT)
-            .await
-        {
-            Ok(b) if b.is_empty() => break,
-            Ok(b) => {
-                if reply.send(Ok(Bytes::copy_from_slice(&b))).await.is_err() {
+        let Some(cb) = clipboard() else {
+            return;
+        };
+        if holds_remote_offer(&cb) {
+            let error = std::io::Error::other("clipboard holds the server's offer");
+            let _ = reply.send(Err(error)).await;
+            return;
+        }
+        // A text request may name a flavour the local source does not
+        // advertise; any text flavour it does have will do.
+        let available: Vec<String> = cb
+            .formats()
+            .mime_types()
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
+        if sensitive_selection(&available) {
+            let _ = reply
+                .send(Err(std::io::Error::other(
+                    "clipboard selection is marked sensitive",
+                )))
+                .await;
+            return;
+        }
+        let Some(actual) = resolve_mime(&mime_type, &available) else {
+            let error = std::io::Error::other(format!("clipboard has no {mime_type}"));
+            let _ = reply.send(Err(error)).await;
+            return;
+        };
+        let stream = match cb.read_future(&[actual], glib::Priority::DEFAULT).await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                let _ = reply.send(Err(std::io::Error::other(e.to_string()))).await;
+                return;
+            }
+        };
+        loop {
+            match stream
+                .read_bytes_future(CHUNK, glib::Priority::DEFAULT)
+                .await
+            {
+                Ok(b) if b.is_empty() => break,
+                Ok(b) => {
+                    if reply.send(Ok(Bytes::copy_from_slice(&b))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(std::io::Error::other(e.to_string()))).await;
                     break;
                 }
             }
-            Err(e) => {
-                let _ = reply.send(Err(std::io::Error::other(e.to_string()))).await;
-                break;
-            }
         }
-    }
-    let _ = stream.close_future(glib::Priority::DEFAULT).await;
+        let _ = stream.close_future(glib::Priority::DEFAULT).await;
+    });
 }
 
 /// Make the server's offer the local selection, or clear ours for an empty
@@ -409,14 +380,8 @@ mod imp {
 
     impl ContentProviderImpl for RemoteProvider {
         fn formats(&self) -> gdk::ContentFormats {
-            // The marker tells other bridges, and clipboard managers that
-            // keep it, that this is a peer's item and not a copy to offer.
             let mimes = self.mime_types.borrow();
-            let refs: Vec<&str> = mimes
-                .iter()
-                .map(String::as_str)
-                .chain([OWN_SOURCE_MIME])
-                .collect();
+            let refs: Vec<&str> = mimes.iter().map(String::as_str).collect();
             gdk::ContentFormats::new(&refs)
         }
 
@@ -431,10 +396,6 @@ mod imp {
             let mime_type = mime_type.to_string();
             let stream = stream.clone();
             Box::pin(async move {
-                // The marker carries no data.
-                if mime_type == OWN_SOURCE_MIME {
-                    return Ok(());
-                }
                 let failed = |m: String| glib::Error::new(gio::IOErrorEnum::Failed, &m);
                 let tx = tx
                     .and_then(|w| w.upgrade())
@@ -731,21 +692,6 @@ mod tests {
         bars.clear_connection(1);
         assert!(!bars.is_dismissed((1, 1)));
         assert!(bars.is_dismissed((2, 1)));
-    }
-
-    #[test]
-    fn a_bridge_selection_and_the_emptiness_it_leaves_are_not_copies() {
-        let watch = LocalSelection::new(Vec::new, Vec::new);
-        assert!(!watch.bridge_change(false, false), "a copy");
-        assert!(!watch.bridge_change(false, true), "a clear by someone else");
-        assert!(
-            watch.bridge_change(true, false),
-            "a proxy took the clipboard"
-        );
-        assert!(watch.bridge_change(false, true), "the proxy was cleared");
-        assert!(!watch.bridge_change(false, true), "a later clear");
-        assert!(watch.bridge_change(true, false));
-        assert!(!watch.bridge_change(false, false), "a copy over the proxy");
     }
 
     #[test]

@@ -92,10 +92,6 @@ impl<S: ChunkSink> ChunkSink for Metered<S> {
     async fn finish(&mut self) -> io::Result<()> {
         self.sink.finish().await
     }
-
-    async fn closed(&mut self) {
-        self.sink.closed().await
-    }
 }
 
 /// The jobs of one bridge. `report` is called on the owner's thread with

@@ -1098,11 +1098,11 @@ fn clipboard(target: &Target, set: Option<String>, secs: u64) -> Result<()> {
     )?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     if let Some(text) = set {
-        clip.offer(TEXT_MIMES.iter().map(|m| m.to_string()).collect(), 0);
+        clip.offer(TEXT_MIMES.iter().map(|m| m.to_string()).collect());
         println!("  offering {text:?} as text; holding {secs}s");
         let mut pastes = 0;
         while std::time::Instant::now() < deadline {
-            if let Ok(ClipboardEvent::Paste { mime_type, fd, .. }) =
+            if let Ok(ClipboardEvent::Paste { mime_type, fd }) =
                 rx.recv_timeout(std::time::Duration::from_millis(200))
             {
                 let mut f = std::fs::File::from(fd);

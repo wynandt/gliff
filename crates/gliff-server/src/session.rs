@@ -205,10 +205,6 @@ where
     )
     .map_err(|e| tracing::warn!(error = %e, "clipboard bridge unavailable"))
     .ok();
-    // The selection the compositor held before the client connected is not
-    // offered: it would replace the client's clipboard on every connect,
-    // while the client offers its own.
-    while clip_ev_rx.try_recv().is_ok() {}
     let (clip_out_tx, mut clip_out_rx) = outbound_channel();
     let (report_tx, cancel_rx) = notify::start();
     let jobs = Jobs::new(move |id, progress| {
