@@ -202,7 +202,8 @@ impl Instance {
 
     /// Apply a monitor rule for `name`. A legacy (hyprlang) config takes the
     /// `monitor` keyword; a Lua config rejects keywords and takes the same
-    /// rule through `eval hl.monitor`.
+    /// rule through `eval hl.monitor`. Hyprland 0.57 removed the `keyword`
+    /// request entirely, answering it with "unknown request".
     pub fn set_monitor_mode(
         &self,
         name: &str,
@@ -213,7 +214,9 @@ impl Instance {
     ) -> Result<()> {
         let keyword = format!("keyword monitor {name},{width}x{height}@{hz},auto,{scale}");
         match self.dispatch(&keyword) {
-            Err(Error::Command { response, .. }) if keyword_rejected(&response) => {
+            Err(Error::Command { response, .. })
+                if response.contains("non-legacy") || response == "unknown request" =>
+            {
                 self.dispatch(&format!(
                     "eval hl.monitor({{ output = \"{name}\", mode = \"{width}x{height}@{hz}\", position = \"auto\", scale = {scale} }})"
                 ))
@@ -221,13 +224,6 @@ impl Instance {
             other => other,
         }
     }
-}
-
-/// Whether Hyprland refused `keyword` because the config is Lua. Before
-/// 0.57 it says `keyword can't work with non-legacy parsers`; 0.57 answers
-/// `unknown request`.
-fn keyword_rejected(response: &str) -> bool {
-    response.contains("non-legacy") || response == "unknown request"
 }
 
 /// Round a mode down until `scale` divides it into whole logical pixels.
@@ -310,15 +306,6 @@ impl OptionValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recognizes_lua_keyword_rejection() {
-        assert!(keyword_rejected(
-            "keyword can't work with non-legacy parsers"
-        ));
-        assert!(keyword_rejected("unknown request")); // Hyprland 0.57
-        assert!(!keyword_rejected("Invalid monitor"));
-    }
 
     #[test]
     fn discovers_newest_live_instance() {
@@ -405,6 +392,52 @@ mod tests {
             matches!(result, Err(Error::Command { response, .. }) if response == "monitor not found")
         );
         assert_eq!(commands, ["dispatch dpms on gliff-7"]);
+    }
+
+    #[test]
+    fn set_monitor_mode_falls_back_to_lua_when_keywords_are_rejected() {
+        // A legacy (hyprlang) config takes the keyword as is.
+        let (result, commands) = against_socket(&["ok"], |i| {
+            i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+        });
+        assert!(result.is_ok());
+        assert_eq!(commands, ["keyword monitor gliff-7,1600x900@60,auto,1"]);
+
+        // Hyprland 0.56 with a Lua config rejects keywords.
+        let (result, commands) =
+            against_socket(&["keyword can't work with non-legacy parsers", "ok"], |i| {
+                i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+            });
+        assert!(result.is_ok());
+        assert_eq!(
+            commands,
+            [
+                "keyword monitor gliff-7,1600x900@60,auto,1",
+                r#"eval hl.monitor({ output = "gliff-7", mode = "1600x900@60", position = "auto", scale = 1 })"#,
+            ]
+        );
+
+        // Hyprland 0.57 removed the keyword request entirely.
+        let (result, commands) = against_socket(&["unknown request", "ok"], |i| {
+            i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            commands,
+            [
+                "keyword monitor gliff-7,1600x900@60,auto,1",
+                r#"eval hl.monitor({ output = "gliff-7", mode = "1600x900@60", position = "auto", scale = 1 })"#,
+            ]
+        );
+
+        // Any other error does not fall back.
+        let (result, commands) = against_socket(&["monitor not found"], |i| {
+            i.set_monitor_mode("gliff-7", 1600, 900, 60, 1.0)
+        });
+        assert!(
+            matches!(result, Err(Error::Command { response, .. }) if response == "monitor not found")
+        );
+        assert_eq!(commands, ["keyword monitor gliff-7,1600x900@60,auto,1"]);
     }
 
     #[test]
