@@ -46,6 +46,9 @@ const MAX_ZOOMED_PIXELS: u64 = 7680 * 4320;
 const MAX_ZOOMED_SIDE: u32 = 8192;
 // Matches the cursor size the UI accepts (`remote_cursor`).
 const MAX_CURSOR: u32 = 1024;
+/// How long a failed write waits for a notice the server sent before it
+/// closed; by then the notice has already arrived, so this is generous.
+const LAST_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A decoded frame with the geometry it was configured under, so the UI
 /// never paints a frame with another configuration's view or scale (frames
@@ -730,8 +733,22 @@ where
                 continue;
             }
             written = &mut writes => {
-                written.context("writer task")?.context("write to server")?;
-                return Ok(());
+                let Err(e) = written.context("writer task")?.context("write to server") else {
+                    return Ok(());
+                };
+                // A server that ended the session may close before its notice
+                // is read here, so read what it left before calling it a drop.
+                let notice = async {
+                    loop {
+                        if let ServerMsg::Error { code, message, .. } = reader.read_msg().await? {
+                            return Ok::<_, gliff_transport::Error>(server_error(code, message));
+                        }
+                    }
+                };
+                return Err(match tokio::time::timeout(LAST_NOTICE_WAIT, notice).await {
+                    Ok(Ok(notice)) => notice,
+                    _ => e,
+                });
             }
             _ = tokio::time::sleep_until(drain_at),
                 if undelivered.is_some()

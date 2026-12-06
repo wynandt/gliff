@@ -4,6 +4,7 @@ use std::future::Future;
 use std::ops::{ControlFlow, Deref, DerefMut};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -114,10 +115,16 @@ where
 
     let instance = report_setup(
         &mut writer,
+        shutdown.as_mut(),
         cfg.target.instance().context("find Hyprland instance"),
     )
     .await?;
-    let output = report_setup(&mut writer, setup_output(&instance, &cfg, &caps)).await?;
+    let output = report_setup(
+        &mut writer,
+        shutdown.as_mut(),
+        setup_output(&instance, &cfg, &caps),
+    )
+    .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
@@ -158,7 +165,7 @@ where
         ctl,
         settings,
         encoder,
-    } = report_setup(&mut writer, started).await?;
+    } = report_setup(&mut writer, shutdown.as_mut(), started).await?;
     // Pipelined behind HelloAck, never waited on: the Pong seeds the
     // round-trip estimate, usually before the first frame ack arrives.
     writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
@@ -180,6 +187,7 @@ where
     let allow_shm = !matches!(video, VideoTier::Gpu(_));
     let capturer = report_setup(
         &mut writer,
+        shutdown.as_mut(),
         start_capture(
             &cfg.target,
             &output.name,
@@ -192,7 +200,12 @@ where
     )
     .await?;
 
-    let input = report_setup(&mut writer, start_input(&cfg.target, &output.name, &keymap)).await?;
+    let input = report_setup(
+        &mut writer,
+        shutdown.as_mut(),
+        start_input(&cfg.target, &output.name, &keymap),
+    )
+    .await?;
     input.send(output.logical_extent()).ok();
     if output.is_headless() {
         // Focus follows the pointer, so put it on the new screen right away:
@@ -395,16 +408,31 @@ fn ended_by_host() -> ServerMsg {
 
 /// Pass a setup step's result through, first telling the client why the
 /// session cannot start when the step failed; otherwise all the client sees
-/// is the connection closing.
-async fn report_setup<T, W>(writer: &mut Framed<W>, step: Result<T>) -> Result<T>
+/// is the connection closing. A signal that arrived during setup is the
+/// reason given, so the client does not reconnect.
+async fn report_setup<T, W, S>(
+    writer: &mut Framed<W>,
+    shutdown: Pin<&mut S>,
+    step: Result<T>,
+) -> Result<T>
 where
     W: AsyncWrite + Unpin,
+    S: Future<Output = ()>,
 {
     if let Err(e) = &step {
+        // Yielding lets the runtime take in a signal setup kept it from seeing.
+        let ended = tokio::select! {
+            biased;
+            () = shutdown => true,
+            () = tokio::task::yield_now() => false,
+        };
+        let notice = if ended {
+            ended_by_host()
+        } else {
+            ServerMsg::error(ERROR_SETUP, format!("{e:#}"))
+        };
         // The session ends either way, so a failed write changes nothing.
-        let _ = writer
-            .write_msg(&ServerMsg::error(ERROR_SETUP, format!("{e:#}")))
-            .await;
+        let _ = writer.write_msg(&notice).await;
     }
     step
 }
@@ -1941,6 +1969,24 @@ fn stream_limit(encoder: (u32, u32), caps: &ClientCaps) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_setup_failure_after_a_signal_reports_the_host_ending() {
+        for (signalled, code) in [(true, ERROR_ENDED_BY_HOST), (false, ERROR_SETUP)] {
+            let (socket, peer) = tokio::io::duplex(1024);
+            let shutdown = async move {
+                if !signalled {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut writer = Framed::new(socket);
+            let step: Result<()> = Err(anyhow::anyhow!("no output"));
+            let step = report_setup(&mut writer, std::pin::pin!(shutdown), step).await;
+            assert!(step.is_err());
+            let msg: ServerMsg = Framed::new(peer).read_msg().await.unwrap();
+            assert!(matches!(msg, ServerMsg::Error { code: c, .. } if c == code));
+        }
+    }
     #[test]
     fn slow_dpms_ipc_does_not_block_the_streaming_runtime() {
         let (started, ready) = std::sync::mpsc::channel();
