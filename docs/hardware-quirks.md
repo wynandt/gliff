@@ -248,17 +248,6 @@ images arrive.
   Hyprland's queue while `output remove` arrives on the hyprctl socket, and
   Hyprland can handle the remove first. The capture thread therefore ends
   with a roundtrip, which blocks until Hyprland has processed the destroys.
-- **A config reload resets a headless output's mode.** The server sets the
-  mode with a runtime monitor rule, and `hyprctl reload` discards it: the
-  output drops back to its default (1920x1080 at scale 1.25 on the machine
-  that showed it) while the session still believes it set the client's size.
-  Every captured frame then differs from the session's output size and the
-  client's picture stops updating on a live connection. When a headless frame
-  does not match, the server reads the output's mode back; if it is not the
-  one the session set, the server sets that mode again, and follows what the
-  output has if Hyprland keeps its own. A reload that leaves the size alone
-  but changes the scale produces no mismatched frame and goes unnoticed
-  until a client resize makes the server set a different mode.
 
 ## Hyprland with the Lua config (Omarchy)
 
@@ -268,6 +257,12 @@ position = "auto", scale = ... })`, which applies at runtime. `output create
 headless` and `output remove` are hyprctl commands and work with both config
 types. The server reads back the mode Hyprland applied instead of assuming
 the request took effect.
+
+A config reload (`hyprctl reload`) discards the runtime monitor rule, from
+`keyword monitor` and `eval hl.monitor` alike, and the headless output falls
+back to its default mode, so every captured frame stops matching the
+session's size. The server then sets the mode again. A reload that changes
+only the scale is not noticed.
 
 ## Hyper-V guests (no render node)
 
