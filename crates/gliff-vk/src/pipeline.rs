@@ -182,6 +182,7 @@ impl Encoder {
     }
 
     pub fn new(gpu: &Arc<Gpu>, settings: EncoderSettings, dual: bool) -> Result<Self> {
+        check_even_size(settings.width, settings.height)?;
         let main = Stream::new(gpu, &settings, 0)?;
         let aux = if dual {
             Some(Stream::new(gpu, &settings, 1)?)
@@ -690,6 +691,17 @@ impl DecodeStream {
     }
 }
 
+/// H.264 crops 4:2:0 pictures in two-pixel steps, so an odd side would be
+/// encoded one pixel larger than asked. Refuse it, as the CPU tier does.
+fn check_even_size(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(Error::Unsupported(format!(
+            "{width}x{height} is not an even, non-zero size"
+        )));
+    }
+    Ok(())
+}
+
 /// A decoded picture of `extent` must hold every pixel of the `stream` size
 /// the recombine reads.
 fn check_covers(extent: (u32, u32), stream: (u32, u32)) -> Result<()> {
@@ -903,6 +915,15 @@ mod tests {
         let recovered = keyframe(&mut full, 640, 480).main;
         let pixels = decoder.decode_to_bgra(&recovered, &[]).unwrap();
         assert_eq!(pixels.map(|p| p.len()), Some(640 * 480 * 4));
+    }
+
+    #[test]
+    fn the_encoder_takes_only_even_sizes() {
+        assert!(check_even_size(1058, 596).is_ok());
+        assert!(check_even_size(2, 2).is_ok());
+        for (w, h) in [(1058, 595), (1059, 596), (0, 360), (640, 0)] {
+            assert!(check_even_size(w, h).is_err(), "{w}x{h}");
+        }
     }
 
     #[test]
