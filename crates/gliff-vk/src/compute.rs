@@ -1,6 +1,7 @@
 //! The two compute passes: the AVC444 split (BGRA -> 2x NV12) on the server
 //! and the recombine (2x NV12 -> BGRA) on the client.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use ash::vk;
@@ -22,6 +23,14 @@ struct Push {
     zoom: i32,
 }
 
+const DESCRIPTOR_CACHE_SIZE: usize = 16;
+
+struct DescriptorCache {
+    sets: [vk::DescriptorSet; DESCRIPTOR_CACHE_SIZE],
+    keys: [Option<[u64; 3]>; DESCRIPTOR_CACHE_SIZE],
+    next_evict: usize,
+}
+
 /// One compute pipeline with a fixed descriptor layout: some sampled images
 /// followed by some storage images, all at set 0.
 pub(crate) struct Pass {
@@ -31,6 +40,7 @@ pub(crate) struct Pass {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pool: vk::DescriptorPool,
+    cache: RefCell<DescriptorCache>,
     sampled: u32,
     storage: u32,
 }
@@ -101,19 +111,27 @@ impl Pass {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    descriptor_count: sampled.max(1) * 4,
+                    descriptor_count: sampled.max(1) * DESCRIPTOR_CACHE_SIZE as u32,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: storage.max(1) * 4,
+                    descriptor_count: storage.max(1) * DESCRIPTOR_CACHE_SIZE as u32,
                 },
             ];
             let pool = gpu.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(4)
+                    .max_sets(DESCRIPTOR_CACHE_SIZE as u32)
                     .pool_sizes(&sizes),
                 None,
             )?;
+            let layouts = [set_layout; DESCRIPTOR_CACHE_SIZE];
+            let allocated = gpu.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )?;
+            let mut sets = [vk::DescriptorSet::null(); DESCRIPTOR_CACHE_SIZE];
+            sets.copy_from_slice(&allocated);
             Ok(Self {
                 gpu: gpu.clone(),
                 sampler,
@@ -121,6 +139,11 @@ impl Pass {
                 layout,
                 pipeline,
                 pool,
+                cache: RefCell::new(DescriptorCache {
+                    sets,
+                    keys: [None; DESCRIPTOR_CACHE_SIZE],
+                    next_evict: 0,
+                }),
                 sampled,
                 storage,
             })
@@ -130,63 +153,69 @@ impl Pass {
     /// Record one dispatch over `width x height` pixels in 2x2 blocks.
     /// `views` lists the sampled views then the storage views, in binding
     /// order; the caller has put the images in the right layouts.
-    ///
-    /// The descriptor pool is reset here, so at most one dispatch of this pass
-    /// may be in flight: the callers submit and wait per frame.
     fn dispatch(
         &self,
         cmd: vk::CommandBuffer,
+        key: [u64; 3],
         views: &[vk::ImageView],
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         has_aux: bool,
         zoom: u32,
     ) -> Result<()> {
         debug_assert_eq!(views.len() as u32, self.sampled + self.storage);
         let dev = &self.gpu.device;
-        // SAFETY: valid handles; the set is used only by this command buffer,
-        // which completes before the next dispatch resets the pool.
+        let set = {
+            let mut cache = self.cache.borrow_mut();
+            if let Some(idx) = cache.keys.iter().position(|k| *k == Some(key)) {
+                cache.sets[idx]
+            } else {
+                let idx = cache.next_evict;
+                cache.next_evict = (idx + 1) % DESCRIPTOR_CACHE_SIZE;
+                let set = cache.sets[idx];
+                cache.keys[idx] = Some(key);
+                let infos: Vec<[vk::DescriptorImageInfo; 1]> = views
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let layout = if (i as u32) < self.sampled {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::GENERAL
+                        };
+                        [vk::DescriptorImageInfo {
+                            sampler: self.sampler,
+                            image_view: v,
+                            image_layout: layout,
+                        }]
+                    })
+                    .collect();
+                let writes: Vec<vk::WriteDescriptorSet> = infos
+                    .iter()
+                    .enumerate()
+                    .map(|(i, info)| {
+                        let ty = if (i as u32) < self.sampled {
+                            vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                        } else {
+                            vk::DescriptorType::STORAGE_IMAGE
+                        };
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(i as u32)
+                            .descriptor_type(ty)
+                            .image_info(info)
+                    })
+                    .collect();
+                // SAFETY: `set` belongs to `self.pool` and is not referenced by
+                // any pending command buffer because `Encoder` and `Decoder`
+                // take `&mut self` and wait for every submission to complete
+                // before returning; `infos` outlives the call.
+                unsafe { dev.update_descriptor_sets(&writes, &[]) };
+                set
+            }
+        };
+        // SAFETY: valid pipeline, layout, descriptor set and push constants
+        // recorded into a command buffer in the recording state.
         unsafe {
-            dev.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())?;
-            let layouts = [self.set_layout];
-            let set = dev.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(self.pool)
-                    .set_layouts(&layouts),
-            )?[0];
-            let infos: Vec<[vk::DescriptorImageInfo; 1]> = views
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    let layout = if (i as u32) < self.sampled {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    } else {
-                        vk::ImageLayout::GENERAL
-                    };
-                    [vk::DescriptorImageInfo {
-                        sampler: self.sampler,
-                        image_view: v,
-                        image_layout: layout,
-                    }]
-                })
-                .collect();
-            let writes: Vec<vk::WriteDescriptorSet> = infos
-                .iter()
-                .enumerate()
-                .map(|(i, info)| {
-                    let ty = if (i as u32) < self.sampled {
-                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER
-                    } else {
-                        vk::DescriptorType::STORAGE_IMAGE
-                    };
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(i as u32)
-                        .descriptor_type(ty)
-                        .image_info(info)
-                })
-                .collect();
-            dev.update_descriptor_sets(&writes, &[]);
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             dev.cmd_bind_descriptor_sets(
                 cmd,
@@ -253,18 +282,17 @@ impl Split {
         extent: (u32, u32),
         transform: u32,
     ) -> Result<()> {
-        let aux_views = aux
-            .map(|a| (a.plane_views[0], a.plane_views[1]))
-            .unwrap_or((main.plane_views[0], main.plane_views[1]));
+        let aux_img = aux.unwrap_or(main);
+        let key = [src.id, main.id, aux_img.id];
         let views = [
             src.view0(),
             main.plane_views[0],
             main.plane_views[1],
-            aux_views.0,
-            aux_views.1,
+            aux_img.plane_views[0],
+            aux_img.plane_views[1],
         ];
         self.0
-            .dispatch(cmd, &views, extent.0, extent.1, aux.is_some(), transform)
+            .dispatch(cmd, key, &views, extent, aux.is_some(), transform)
     }
 }
 
@@ -293,17 +321,22 @@ impl Recombine {
         (width, height): (u32, u32),
         zoom: u32,
     ) -> Result<()> {
-        let aux_views = aux
-            .map(|a| (a.plane_views[0], a.plane_views[1]))
-            .unwrap_or((main.plane_views[0], main.plane_views[1]));
+        let aux_img = aux.unwrap_or(main);
+        let key = [main.id, aux_img.id, dst.id];
         let views = [
             main.plane_views[0],
             main.plane_views[1],
-            aux_views.0,
-            aux_views.1,
+            aux_img.plane_views[0],
+            aux_img.plane_views[1],
             dst.view0(),
         ];
-        self.0
-            .dispatch(cmd, &views, width, height, aux.is_some(), zoom.max(1))
+        self.0.dispatch(
+            cmd,
+            key,
+            &views,
+            (width, height),
+            aux.is_some(),
+            zoom.max(1),
+        )
     }
 }

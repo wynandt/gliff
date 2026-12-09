@@ -3,6 +3,7 @@
 //! visible buffers for bitstreams and readback.
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ash::vk;
@@ -14,6 +15,12 @@ use crate::{Error, Result};
 
 pub const NV12: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 pub const LINEAR_MODIFIER: u64 = 0;
+
+static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_image_id() -> u64 {
+    NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A dmabuf plane description shared with the capture and display sides.
 pub struct DmabufPlane<'a> {
@@ -28,6 +35,7 @@ pub struct DmabufPlane<'a> {
 
 /// A device image plus its memory and the views the pipelines use.
 pub struct Image {
+    pub(crate) id: u64,
     gpu: Arc<Gpu>,
     pub(crate) image: vk::Image,
     /// A plane-per-image import (see `import_nv12_planes`): `image` is the
@@ -84,6 +92,7 @@ impl Image {
             (image, memory)
         };
         let mut img = Self {
+            id: next_image_id(),
             gpu: gpu.clone(),
             image,
             memory: vec![memory],
@@ -158,6 +167,7 @@ impl Image {
             (image, memory)
         };
         let mut img = Self {
+            id: next_image_id(),
             gpu: gpu.clone(),
             image,
             memory: vec![memory],
@@ -256,6 +266,7 @@ impl Image {
             (image, memory)
         };
         let mut img = Self {
+            id: next_image_id(),
             gpu: gpu.clone(),
             image,
             memory: vec![memory],
@@ -310,6 +321,7 @@ impl Image {
             (image, memory)
         };
         let mut img = Self {
+            id: next_image_id(),
             gpu: gpu.clone(),
             image,
             memory: vec![memory],
@@ -410,6 +422,7 @@ impl Image {
             .push_next(&mut external);
         let (image, memory) = Self::create_imported(gpu, &info, plane.fd)?;
         let mut img = Self {
+            id: next_image_id(),
             gpu: gpu.clone(),
             image,
             memory: vec![memory],
@@ -541,6 +554,7 @@ impl Image {
             (image, vec![memory])
         };
         let mut img = Self {
+            id: next_image_id(),
             gpu: gpu.clone(),
             image,
             memory,
@@ -654,6 +668,7 @@ impl Image {
             }
         }
         let mut img = Self {
+            id: next_image_id(),
             gpu: gpu.clone(),
             image: images[0],
             extra: vec![images[1]],
