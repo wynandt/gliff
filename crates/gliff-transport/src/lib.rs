@@ -54,6 +54,8 @@ struct Header {
 pub struct Framed<S> {
     stream: S,
     read_buf: BytesMut,
+    write_body: Vec<u8>,
+    coalesce_buf: Vec<u8>,
     /// Header of a frame whose body has not arrived, so a cancelled
     /// `read_msg` resumes where it stopped.
     pending: Option<Header>,
@@ -69,6 +71,8 @@ impl<S> Framed<S> {
         Self {
             stream,
             read_buf: BytesMut::with_capacity(64 * 1024),
+            write_body: Vec::with_capacity(256),
+            coalesce_buf: Vec::new(),
             pending: None,
             payload_left: 0,
             skip_left: 0,
@@ -80,39 +84,80 @@ impl<S> Framed<S> {
     }
 }
 
+const COALESCE_RETAIN_CAP: usize = 2 * 1024 * 1024;
+const BODY_RETAIN_CAP: usize = 64 * 1024;
+
 impl<S: AsyncWrite + Unpin> Framed<S> {
+    fn shrink_write_buffers(&mut self) {
+        self.coalesce_buf.clear();
+        if self.coalesce_buf.capacity() > COALESCE_RETAIN_CAP {
+            self.coalesce_buf.shrink_to(COALESCE_RETAIN_CAP);
+        }
+        if self.write_body.capacity() > BODY_RETAIN_CAP {
+            self.write_body.clear();
+            self.write_body.shrink_to(BODY_RETAIN_CAP);
+        }
+    }
+
     /// Write a message with no trailing payload.
     pub async fn write_msg<M: Encode<()>>(&mut self, msg: &M) -> Result<()> {
         self.write_msg_with_payloads(msg, &[]).await
     }
 
     /// Write a message then the given payload slices, all in order. Uses
-    /// `write_vectored` so a large encoder payload is not copied into a
-    /// staging buffer first.
+    /// `write_vectored` when the sink supports it so large encoder payloads
+    /// are not copied first, and coalesces into a reusable buffer when the
+    /// sink does not (such as `tokio::io::stdout()` over SSH pipes) to avoid
+    /// multiple blocking-pool round-trips per frame.
     pub async fn write_msg_with_payloads<M: Encode<()>>(
         &mut self,
         msg: &M,
         payloads: &[&[u8]],
     ) -> Result<()> {
-        let body = minicbor::to_vec(msg)?;
-        if body.len() > MAX_FRAME_BODY {
-            return Err(Error::BodyTooLarge(saturating_u32(body.len())));
+        self.write_body.clear();
+        if let Err(e) = minicbor::encode(msg, &mut self.write_body) {
+            self.shrink_write_buffers();
+            return Err(e.into());
+        }
+        if self.write_body.len() > MAX_FRAME_BODY {
+            let len = saturating_u32(self.write_body.len());
+            self.shrink_write_buffers();
+            return Err(Error::BodyTooLarge(len));
         }
         if let Some(p) = payloads.iter().find(|p| p.len() > MAX_PAYLOAD as usize) {
+            self.shrink_write_buffers();
             return Err(Error::PayloadTooLarge(saturating_u32(p.len())));
         }
         let payload_len: usize = payloads.iter().map(|p| p.len()).sum();
         if payload_len > MAX_FRAME_PAYLOAD as usize {
+            self.shrink_write_buffers();
             return Err(Error::PayloadTooLarge(saturating_u32(payload_len)));
         }
         let mut header = [0u8; HEADER_LEN];
-        header[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        header[..4].copy_from_slice(&(self.write_body.len() as u32).to_le_bytes());
         header[4..].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        if !self.stream.is_write_vectored() {
+            let total = HEADER_LEN + self.write_body.len() + payload_len;
+            self.coalesce_buf.clear();
+            self.coalesce_buf.reserve(total);
+            self.coalesce_buf.extend_from_slice(&header);
+            self.coalesce_buf.extend_from_slice(&self.write_body);
+            for p in payloads {
+                self.coalesce_buf.extend_from_slice(p);
+            }
+            let write_res = self.stream.write_all(&self.coalesce_buf).await;
+            self.shrink_write_buffers();
+            write_res?;
+            self.stream.flush().await?;
+            return Ok(());
+        }
         let mut parts: Vec<&[u8]> = Vec::with_capacity(2 + payloads.len());
         parts.push(&header);
-        parts.push(&body);
+        parts.push(&self.write_body);
         parts.extend_from_slice(payloads);
-        write_all_vectored(&mut self.stream, &parts).await?;
+        let write_res = write_all_vectored(&mut self.stream, &parts).await;
+        self.shrink_write_buffers();
+        write_res?;
         self.stream.flush().await?;
         Ok(())
     }
@@ -498,5 +543,103 @@ mod tests {
         assert!(matches!(key, ClientMsg::Key { .. }));
         assert!(cancelled > 100, "only {cancelled} cancellations");
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn coalesce_buffer_shrinks_after_oversized_write() {
+        let mut framed = Framed::new(tokio::io::sink());
+        assert!(!framed.stream.is_write_vectored());
+        let big = vec![0x42u8; COALESCE_RETAIN_CAP + 512 * 1024];
+        let msg = ClientMsg::ClipboardData {
+            id: 1,
+            offset: 0,
+            data_len: big.len() as u32,
+            done: true,
+        };
+        framed.write_msg_with_payloads(&msg, &[&big]).await.unwrap();
+        assert!(
+            framed.coalesce_buf.capacity() <= COALESCE_RETAIN_CAP,
+            "coalesce_buf retained {} bytes after oversized write",
+            framed.coalesce_buf.capacity()
+        );
+
+        let huge_keymap = ClientMsg::Keymap {
+            keymap: "x".repeat(MAX_FRAME_BODY + 1024),
+        };
+        assert!(matches!(
+            framed.write_msg(&huge_keymap).await,
+            Err(Error::BodyTooLarge(_))
+        ));
+        assert!(
+            framed.write_body.capacity() <= BODY_RETAIN_CAP,
+            "write_body retained {} bytes after BodyTooLarge error",
+            framed.write_body.capacity()
+        );
+    }
+
+    struct NonVectored<W> {
+        inner: W,
+        writes: usize,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for NonVectored<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes += 1;
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_frame_reads_back() {
+        let mut wr = Framed::new(NonVectored {
+            inner: Vec::new(),
+            writes: 0,
+        });
+        assert!(!wr.stream.is_write_vectored());
+        let msg = ClientMsg::ClipboardData {
+            id: 7,
+            offset: 0,
+            data_len: 5100,
+            done: true,
+        };
+        let p1 = vec![0x3au8; 5000];
+        let p2 = vec![0xc5u8; 100];
+        wr.write_msg_with_payloads(&msg, &[&p1, &p2]).await.unwrap();
+        let out = wr.into_inner();
+        assert_eq!(out.writes, 1);
+
+        let mut rd = Framed::new(std::io::Cursor::new(out.inner));
+        let got: ClientMsg = rd.read_msg().await.unwrap();
+        assert_eq!(got, msg);
+        assert_eq!(
+            &rd.read_payload(p1.len() as u32).await.unwrap()[..],
+            &p1[..]
+        );
+        assert_eq!(
+            &rd.read_payload(p2.len() as u32).await.unwrap()[..],
+            &p2[..]
+        );
     }
 }
