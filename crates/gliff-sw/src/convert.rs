@@ -57,12 +57,20 @@ const C_BIAS: i32 = (128 << FRAC) + HALF;
 /// top-left pixel, exactly as `gliff_proto::chroma::yuv444_to_nv12` does.
 /// Width and height must be even; `stride` is bytes per source row.
 pub fn bgra_to_i420(bgra: &[u8], stride: usize, width: usize, height: usize) -> I420 {
+    let mut out = I420::new(width, height);
+    bgra_to_i420_into(bgra, stride, &mut out);
+    out
+}
+
+/// Like [`bgra_to_i420`], writing into a pre-allocated `out` buffer so hot
+/// paths avoid per-frame allocations and page faults.
+pub fn bgra_to_i420_into(bgra: &[u8], stride: usize, out: &mut I420) {
+    let (width, height) = (out.width, out.height);
     assert!(
         width.is_multiple_of(2) && height.is_multiple_of(2),
         "dimensions must be even"
     );
     let cw = width / 2;
-    let mut out = I420::new(width, height);
     out.y
         .par_chunks_mut(2 * width)
         .zip(out.u.par_chunks_mut(cw))
@@ -76,7 +84,48 @@ pub fn bgra_to_i420(bgra: &[u8], stride: usize, width: usize, height: usize) -> 
             row_y(bottom, y_bottom);
             row_uv(top, u, v, 2);
         });
-    out
+}
+
+/// Fused single-pass BGRA -> Dual420 (main + aux I420), bit-identical to
+/// `split_yuv444(&bgra_to_yuv444(...))` without allocating an intermediate
+/// full-resolution 4:4:4 frame.
+pub fn bgra_to_dual_i420(bgra: &[u8], stride: usize, width: usize, height: usize) -> (I420, I420) {
+    let mut main = I420::new(width, height);
+    let mut aux = I420::new(width, height);
+    bgra_to_dual_i420_into(bgra, stride, &mut main, &mut aux);
+    (main, aux)
+}
+
+/// Like [`bgra_to_dual_i420`], writing directly into pre-allocated `main` and
+/// `aux` buffers.
+pub fn bgra_to_dual_i420_into(bgra: &[u8], stride: usize, main: &mut I420, aux: &mut I420) {
+    let (width, height) = (main.width, main.height);
+    assert_eq!((aux.width, aux.height), (width, height));
+    assert!(
+        width.is_multiple_of(2) && height.is_multiple_of(2),
+        "dimensions must be even"
+    );
+    let cw = width / 2;
+    let half = height / 2;
+    let (aux_u_odd, aux_v_odd) = aux.y.split_at_mut(half * width);
+    main.y
+        .par_chunks_mut(2 * width)
+        .zip(main.u.par_chunks_mut(cw))
+        .zip(main.v.par_chunks_mut(cw))
+        .zip(aux.u.par_chunks_mut(cw))
+        .zip(aux.v.par_chunks_mut(cw))
+        .zip(aux_u_odd.par_chunks_mut(width))
+        .zip(aux_v_odd.par_chunks_mut(width))
+        .enumerate()
+        .for_each(|(pair, ((((((my, mu), mv), au), av), ay_u), ay_v))| {
+            let even = &bgra[2 * pair * stride..][..width * 4];
+            let odd = &bgra[(2 * pair + 1) * stride..][..width * 4];
+            let (my_even, my_odd) = my.split_at_mut(width);
+            row_y(even, my_even);
+            row_uv_split(even, mu, mv, au, av);
+            row_y(odd, my_odd);
+            row_uv(odd, ay_u, ay_v, 1);
+        });
 }
 
 /// Convert BGRA to planar 4:4:4, for the dual-stream split.
@@ -215,6 +264,27 @@ fn row_uv(bgra: &[u8], u: &mut [u8], v: &mut [u8], step: usize) {
     scalar::row_uv(bgra, u, v, step);
 }
 
+fn row_uv_split(
+    bgra: &[u8],
+    main_u: &mut [u8],
+    main_v: &mut [u8],
+    aux_u: &mut [u8],
+    aux_v: &mut [u8],
+) {
+    let cw = main_u.len();
+    assert!(
+        main_v.len() == cw && aux_u.len() == cw && aux_v.len() == cw && bgra.len() >= cw * 2 * 4
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected on this CPU.
+            return unsafe { avx2::row_uv_split(bgra, main_u, main_v, aux_u, aux_v) };
+        }
+    }
+    scalar::row_uv_split(bgra, main_u, main_v, aux_u, aux_v);
+}
+
 /// One row of BGRA from luma and chroma rows. With `upsample`, each chroma
 /// sample covers two pixels; `y.len()` must then be even.
 fn row_bgra(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8], upsample: bool) {
@@ -251,6 +321,29 @@ mod scalar {
             let (b, g, r) = (px[0] as i32, px[1] as i32, px[2] as i32);
             *u = clamp((KUR as i32 * r + KUG as i32 * g + KUB as i32 * b + C_BIAS) >> FRAC);
             *v = clamp((KVR as i32 * r + KVG as i32 * g + KVB as i32 * b + C_BIAS) >> FRAC);
+        }
+    }
+
+    pub fn row_uv_split(
+        bgra: &[u8],
+        main_u: &mut [u8],
+        main_v: &mut [u8],
+        aux_u: &mut [u8],
+        aux_v: &mut [u8],
+    ) {
+        for i in 0..main_u.len() {
+            let p0 = &bgra[(2 * i) * 4..][..4];
+            let (b0, g0, r0) = (p0[0] as i32, p0[1] as i32, p0[2] as i32);
+            main_u[i] =
+                clamp((KUR as i32 * r0 + KUG as i32 * g0 + KUB as i32 * b0 + C_BIAS) >> FRAC);
+            main_v[i] =
+                clamp((KVR as i32 * r0 + KVG as i32 * g0 + KVB as i32 * b0 + C_BIAS) >> FRAC);
+            let p1 = &bgra[(2 * i + 1) * 4..][..4];
+            let (b1, g1, r1) = (p1[0] as i32, p1[1] as i32, p1[2] as i32);
+            aux_u[i] =
+                clamp((KUR as i32 * r1 + KUG as i32 * g1 + KUB as i32 * b1 + C_BIAS) >> FRAC);
+            aux_v[i] =
+                clamp((KVR as i32 * r1 + KVG as i32 * g1 + KVB as i32 * b1 + C_BIAS) >> FRAC);
         }
     }
 
@@ -393,6 +486,62 @@ mod avx2 {
             }
         }
         scalar::row_uv(&bgra[n * step * 4..], &mut u[n..], &mut v[n..], step);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn row_uv_split(
+        bgra: &[u8],
+        main_u: &mut [u8],
+        main_v: &mut [u8],
+        aux_u: &mut [u8],
+        aux_v: &mut [u8],
+    ) {
+        let ku = coef(KUB, KUG, KUR);
+        let kv = coef(KVB, KVG, KVR);
+        let bias = _mm256_set1_epi32(C_BIAS);
+        let deinterleave = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let cw = main_u.len();
+        let n = cw / 8 * 8;
+        for i in (0..n).step_by(8) {
+            // SAFETY: 16 pixels (64 bytes) at `(2*i)*4` are in bounds; each
+            // output receives 8 bytes at offset `i`.
+            unsafe {
+                let p = bgra.as_ptr().add(i * 2 * 4);
+                let (a0, a1) = load_8px(p);
+                let (b0, b1) = load_8px(p.add(32));
+                let u16 = _mm_shuffle_epi8(
+                    pack_16(dot_8px(a0, a1, ku, bias), dot_8px(b0, b1, ku, bias)),
+                    deinterleave,
+                );
+                let v16 = _mm_shuffle_epi8(
+                    pack_16(dot_8px(a0, a1, kv, bias), dot_8px(b0, b1, kv, bias)),
+                    deinterleave,
+                );
+                std::ptr::write_unaligned(
+                    main_u.as_mut_ptr().add(i).cast::<i64>(),
+                    _mm_cvtsi128_si64(u16),
+                );
+                std::ptr::write_unaligned(
+                    aux_u.as_mut_ptr().add(i).cast::<i64>(),
+                    _mm_extract_epi64::<1>(u16),
+                );
+                std::ptr::write_unaligned(
+                    main_v.as_mut_ptr().add(i).cast::<i64>(),
+                    _mm_cvtsi128_si64(v16),
+                );
+                std::ptr::write_unaligned(
+                    aux_v.as_mut_ptr().add(i).cast::<i64>(),
+                    _mm_extract_epi64::<1>(v16),
+                );
+            }
+        }
+        scalar::row_uv_split(
+            &bgra[n * 2 * 4..],
+            &mut main_u[n..],
+            &mut main_v[n..],
+            &mut aux_u[n..],
+            &mut aux_v[n..],
+        );
     }
 
     /// Eight chroma samples as i16, centred on zero.
@@ -589,6 +738,18 @@ mod tests {
                 max_diff(&yuv444_to_bgra(&src), &color::yuv444_to_bgra(&src)) <= 1,
                 "at {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn bgra_to_dual_i420_equals_two_pass_split_exactly() {
+        let mut rng = Rng(29);
+        for (w, h) in SIZES {
+            let bgra = rng.bytes(w * h * 4);
+            let (got_m, got_a) = bgra_to_dual_i420(&bgra, w * 4, w, h);
+            let (want_m, want_a) = split_yuv444(&bgra_to_yuv444(&bgra, w * 4, w, h));
+            assert_eq!(got_m, want_m, "fused dual main at {w}x{h}");
+            assert_eq!(got_a, want_a, "fused dual aux at {w}x{h}");
         }
     }
 
