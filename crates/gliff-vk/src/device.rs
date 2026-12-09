@@ -579,10 +579,11 @@ impl Drop for Commands {
     }
 }
 
-/// A timeline semaphore the compute submissions can be ordered by.
+/// A timeline semaphore the compute and encode submissions can be ordered by.
 pub(crate) struct Timeline {
     gpu: Arc<Gpu>,
     pub(crate) semaphore: vk::Semaphore,
+    value: std::cell::Cell<u64>,
 }
 
 impl Timeline {
@@ -596,7 +597,14 @@ impl Timeline {
         Ok(Self {
             gpu: gpu.clone(),
             semaphore,
+            value: std::cell::Cell::new(0),
         })
+    }
+
+    pub(crate) fn next(&self) -> u64 {
+        let v = self.value.get() + 1;
+        self.value.set(v);
+        v
     }
 }
 

@@ -141,10 +141,18 @@ impl Stream {
         }
     }
 
-    fn submit(&mut self, force_keyframe: bool) -> Result<Pending> {
+    fn is_vk(&self) -> bool {
+        matches!(self, Self::Vk { .. })
+    }
+
+    fn submit(
+        &mut self,
+        force_keyframe: bool,
+        wait_timeline: Option<(vk::Semaphore, u64)>,
+    ) -> Result<Pending> {
         Ok(match self {
             Self::Va { enc, .. } => Pending::Va(enc.submit(force_keyframe)?),
-            Self::Vk { enc, .. } => Pending::Vk(enc.submit(force_keyframe)?),
+            Self::Vk { enc, .. } => Pending::Vk(enc.submit(force_keyframe, wait_timeline)?),
         })
     }
 
@@ -157,14 +165,71 @@ impl Stream {
     }
 }
 
-/// Server side: one encoder object per session.
-pub struct Encoder {
-    gpu: Arc<Gpu>,
+struct EncoderCore {
     timeline: Timeline,
     compute: Commands,
     split: Split,
     main: Stream,
     aux: Option<Stream>,
+}
+
+impl EncoderCore {
+    fn encode_image(
+        &mut self,
+        src: &Image,
+        (w, h): (u32, u32),
+        transform: u32,
+        force_keyframe: bool,
+    ) -> Result<EncodedFrame> {
+        // VA-API cannot wait on Vulkan semaphores, so block on the compute fence there.
+        let vk_chain = self.main.is_vk();
+        let signal = vk_chain.then(|| self.timeline.next());
+        let wait_timeline = signal.map(|v| (self.timeline.semaphore, v));
+        {
+            let (main_ref, aux_ref) = (&self.main, self.aux.as_ref());
+            self.compute
+                .run(self.timeline.semaphore, None, signal, !vk_chain, |cmd| {
+                    src.transition(cmd, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    main_ref.record_acquire(cmd);
+                    if let Some(a) = aux_ref {
+                        a.record_acquire(cmd);
+                    }
+                    let main_out = main_ref.shader_output();
+                    let aux_out = aux_ref.map(Stream::shader_output);
+                    self.split
+                        .record(cmd, src, main_out, aux_out, (w, h), transform)?;
+                    main_out.memory_barrier(cmd);
+                    main_ref.record_release(cmd);
+                    if let Some(a) = aux_ref {
+                        a.record_release(cmd);
+                    }
+                    Ok(())
+                })?;
+        }
+        // Submit both encodes concurrently on their encode queues, then wait:
+        // on dual-engine GPUs (e.g. GTX 1080) main and aux execute in parallel.
+        let main_pending = self.main.submit(force_keyframe, wait_timeline)?;
+        let aux_pending = match &mut self.aux {
+            Some(a) => Some(a.submit(force_keyframe, wait_timeline)?),
+            None => None,
+        };
+        let main_pkt = self.main.finish(main_pending)?;
+        let aux_pkt = match (&mut self.aux, aux_pending) {
+            (Some(a), Some(pending)) => Some(a.finish(pending)?),
+            _ => None,
+        };
+        Ok(EncodedFrame {
+            keyframe: main_pkt.keyframe,
+            main: main_pkt.data,
+            aux: aux_pkt.map(|a| a.data),
+        })
+    }
+}
+
+/// Server side: one encoder object per session.
+pub struct Encoder {
+    gpu: Arc<Gpu>,
+    core: EncoderCore,
     /// Imported capture buffers, keyed by the caller's buffer id.
     imports: HashMap<u64, Image>,
     settings: EncoderSettings,
@@ -191,11 +256,13 @@ impl Encoder {
         };
         Ok(Self {
             gpu: gpu.clone(),
-            timeline: Timeline::new(gpu)?,
-            compute: Commands::new(gpu, gpu.families.compute, gpu.compute_queue)?,
-            split: Split::new(gpu)?,
-            main,
-            aux,
+            core: EncoderCore {
+                timeline: Timeline::new(gpu)?,
+                compute: Commands::new(gpu, gpu.families.compute, gpu.compute_queue)?,
+                split: Split::new(gpu)?,
+                main,
+                aux,
+            },
             imports: HashMap::new(),
             settings,
         })
@@ -217,8 +284,8 @@ impl Encoder {
         self.settings.bitrate = bitrate;
         self.settings.framerate = framerate;
         self.settings.vbv_ms = vbv_ms;
-        self.main.set_rate(bitrate, framerate, vbv_ms);
-        if let Some(a) = &mut self.aux {
+        self.core.main.set_rate(bitrate, framerate, vbv_ms);
+        if let Some(a) = &mut self.core.aux {
             a.set_rate(bitrate, framerate, vbv_ms);
         }
     }
@@ -245,16 +312,19 @@ impl Encoder {
         if !self.imports.contains_key(&key) {
             // A new capture ring means the old buffers are gone.
             if self.imports.len() >= 8 {
-                self.compute.wait()?;
+                self.core.compute.wait()?;
                 self.imports.clear();
             }
             self.imports
                 .insert(key, Image::import_dmabuf(&self.gpu, plane)?);
         }
-        let src = self.imports.remove(&key).expect("inserted above");
-        let result = self.encode_image(&src, transform, force_keyframe);
-        self.imports.insert(key, src);
-        result
+        let src = self.imports.get(&key).expect("inserted above");
+        self.core.encode_image(
+            src,
+            (self.settings.width, self.settings.height),
+            transform,
+            force_keyframe,
+        )
     }
 
     /// Encode packed BGRA pixels (tests and the probe; one extra upload).
@@ -263,60 +333,16 @@ impl Encoder {
         let staging = HostBuffer::new(&self.gpu, bgra.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;
         staging.write(0, bgra);
         let src = Image::bgra_upload(&self.gpu, w, h)?;
-        self.compute
-            .run(self.timeline.semaphore, None, None, true, |cmd| {
+        self.core
+            .compute
+            .run(self.core.timeline.semaphore, None, None, true, |cmd| {
                 src.transition(cmd, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                 src.copy_rgba_from_buffer(cmd, &staging);
                 Ok(())
             })?;
-        self.encode_image(&src, 0, force_keyframe)
-    }
-
-    fn encode_image(
-        &mut self,
-        src: &Image,
-        transform: u32,
-        force_keyframe: bool,
-    ) -> Result<EncodedFrame> {
-        let (w, h) = (self.settings.width, self.settings.height);
-        let (split, main, aux) = (&self.split, &self.main, self.aux.as_ref());
-        // The split blocks until it is done: the encoder reads the surfaces
-        // through VA-API, which knows nothing of Vulkan's fences, or on the
-        // Vulkan encode queue, which then needs no semaphore.
-        self.compute
-            .run(self.timeline.semaphore, None, None, true, |cmd| {
-                src.transition(cmd, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                main.record_acquire(cmd);
-                if let Some(a) = aux {
-                    a.record_acquire(cmd);
-                }
-                let main_out = main.shader_output();
-                let aux_out = aux.map(Stream::shader_output);
-                split.record(cmd, src, main_out, aux_out, (w, h), transform)?;
-                main_out.memory_barrier(cmd);
-                main.record_release(cmd);
-                if let Some(a) = aux {
-                    a.record_release(cmd);
-                }
-                Ok(())
-            })?;
-        // Submit both encodes, then wait: the main stream's readback overlaps
-        // the aux encode on the GPU.
-        let main_pending = self.main.submit(force_keyframe)?;
-        let aux_pending = match &mut self.aux {
-            Some(a) => Some(a.submit(force_keyframe)?),
-            None => None,
-        };
-        let main = self.main.finish(main_pending)?;
-        let aux = match (&mut self.aux, aux_pending) {
-            (Some(a), Some(pending)) => Some(a.finish(pending)?),
-            _ => None,
-        };
-        Ok(EncodedFrame {
-            keyframe: main.keyframe,
-            main: main.data,
-            aux: aux.map(|a| a.data),
-        })
+        let res = self.core.encode_image(&src, (w, h), 0, force_keyframe);
+        self.core.compute.wait()?;
+        res
     }
 }
 
@@ -735,7 +761,7 @@ impl Drop for Decoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        let _ = self.compute.wait();
+        let _ = self.core.compute.wait();
     }
 }
 
