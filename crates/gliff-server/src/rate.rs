@@ -306,6 +306,7 @@ pub enum Reason {
 
 /// One quality level: what the stream gives up when the link cannot pay
 /// for full quality.
+#[derive(Clone, Copy)]
 pub struct Level {
     /// Frame-rate ceiling; `u32::MAX` means the session maximum.
     pub fps_cap: u32,
@@ -365,6 +366,7 @@ pub const LEVELS: [Level; 7] = [
 /// moves use the first measured capacity while downward moves wait for
 /// confirmed congestion.
 pub struct Ladder {
+    levels: Vec<Level>,
     index: usize,
     hold_up: Duration,
     below_since: Option<Instant>,
@@ -377,9 +379,48 @@ const HOLD_UP: Duration = Duration::from_secs(4);
 const MAX_HOLD_UP: Duration = Duration::from_secs(300);
 const DOWN_FLOOR_MULT: f64 = 0.9;
 
+/// Temporal correlation grows above 60 fps, so bitrate demand scales
+/// sub-linearly past 60 fps while staying linear up to 60 fps.
+fn effective_fps(fps: u32) -> f64 {
+    let f = fps.max(1) as f64;
+    if f <= 60.0 {
+        f
+    } else {
+        60.0 * (f / 60.0).powf(0.6)
+    }
+}
+
+fn build_levels(max_fps: u32) -> Vec<Level> {
+    if max_fps <= 60 {
+        return LEVELS.to_vec();
+    }
+    let mut levels = Vec::with_capacity(LEVELS.len() + 2);
+    levels.push(Level {
+        fps_cap: max_fps,
+        aux: true,
+        scale: 1.0,
+    });
+    if max_fps > 120 {
+        levels.push(Level {
+            fps_cap: 120,
+            aux: true,
+            scale: 1.0,
+        });
+    }
+    levels.push(Level {
+        fps_cap: 60,
+        aux: true,
+        scale: 1.0,
+    });
+    levels.extend_from_slice(&LEVELS[1..]);
+    levels
+}
+
 impl Ladder {
+    #[cfg(test)]
     pub fn new(start: usize) -> Self {
         Self {
+            levels: LEVELS.to_vec(),
             index: start.min(LEVELS.len() - 1),
             hold_up: HOLD_UP,
             below_since: None,
@@ -388,8 +429,27 @@ impl Ladder {
         }
     }
 
-    pub fn level(&self) -> &'static Level {
-        &LEVELS[self.index]
+    /// Build a ladder capped at `max_fps`, starting at the 30 fps rung so
+    /// the first burst matches the default 60 fps ladder regardless of `--max-fps`.
+    pub fn for_max_fps(max_fps: u32) -> Self {
+        let levels = build_levels(max_fps);
+        let start = levels
+            .iter()
+            .position(|l| l.fps_cap == 30)
+            .unwrap_or(0)
+            .min(levels.len() - 1);
+        Self {
+            levels,
+            index: start,
+            hold_up: HOLD_UP,
+            below_since: None,
+            last_change: None,
+            last_step_up: None,
+        }
+    }
+
+    pub fn level(&self) -> &Level {
+        &self.levels[self.index]
     }
 
     pub fn index(&self) -> usize {
@@ -413,13 +473,32 @@ impl Ladder {
         } else {
             1.0
         };
-        let fps = level.fps_cap.min(max_fps).max(1) as f64;
+        let fps = effective_fps(level.fps_cap.min(max_fps));
         let px = (pixels as f64 * level.scale as f64 * level.scale as f64).max(1.0);
         0.85 * rate_bps / (streams * fps * px)
     }
 
     /// The lowest (best) level whose per-stream budget stays at or above
     /// `floor_mult` x FLOOR_BPP; the last level when none does.
+    fn select_from(
+        levels: &[Level],
+        rate_bps: f64,
+        pixels: u64,
+        dual: bool,
+        can_drop_aux: bool,
+        max_fps: u32,
+        floor_mult: f64,
+    ) -> usize {
+        levels
+            .iter()
+            .position(|l| {
+                Self::affordable_bpp(rate_bps, pixels, dual, can_drop_aux, max_fps, l)
+                    >= floor_mult * FLOOR_BPP
+            })
+            .unwrap_or(levels.len() - 1)
+    }
+
+    #[cfg(test)]
     fn select(
         rate_bps: f64,
         pixels: u64,
@@ -428,13 +507,15 @@ impl Ladder {
         max_fps: u32,
         floor_mult: f64,
     ) -> usize {
-        LEVELS
-            .iter()
-            .position(|l| {
-                Self::affordable_bpp(rate_bps, pixels, dual, can_drop_aux, max_fps, l)
-                    >= floor_mult * FLOOR_BPP
-            })
-            .unwrap_or(LEVELS.len() - 1)
+        Self::select_from(
+            &LEVELS,
+            rate_bps,
+            pixels,
+            dual,
+            can_drop_aux,
+            max_fps,
+            floor_mult,
+        )
     }
 
     /// Consider a move. Returns the new index when the level changed.
@@ -454,8 +535,16 @@ impl Ladder {
         // Down-moves need real (not app-limited) evidence: a static screen's
         // refinement trickle must not read as a slow link.
         let real = link.rate_recent_bps(now).is_some();
-        let sel = Self::select(rate, pixels, dual, can_drop_aux, max_fps, 1.0);
-        let down = Self::select(rate, pixels, dual, can_drop_aux, max_fps, DOWN_FLOOR_MULT);
+        let sel = Self::select_from(&self.levels, rate, pixels, dual, can_drop_aux, max_fps, 1.0);
+        let down = Self::select_from(
+            &self.levels,
+            rate,
+            pixels,
+            dual,
+            can_drop_aux,
+            max_fps,
+            DOWN_FLOOR_MULT,
+        );
 
         if slow_start {
             if sel < self.index || (down > self.index && real && recent_congestion) {
@@ -468,7 +557,15 @@ impl Ladder {
         if sel < self.index {
             self.below_since = None;
             // Step up needs headroom (1.25x the floor) and a full hold.
-            let up = Self::select(rate, pixels, dual, can_drop_aux, max_fps, 1.25);
+            let up = Self::select_from(
+                &self.levels,
+                rate,
+                pixels,
+                dual,
+                can_drop_aux,
+                max_fps,
+                1.25,
+            );
             let held = self
                 .last_change
                 .is_none_or(|t| now.duration_since(t) >= self.hold_up);
@@ -573,8 +670,14 @@ impl RateController {
     fn set_bounds(&mut self, pixels: u64, streams: u32, max_fps: u32) {
         self.pixels = pixels;
         self.streams = streams.max(1);
-        self.max = ((pixels as f64 * streams.max(1) as f64 * max_fps as f64 * MAX_BPP) as u64)
-            .min(80_000_000) as u32;
+        let max_cap = if max_fps > 60 {
+            200_000_000
+        } else {
+            80_000_000
+        };
+        self.max = ((pixels as f64 * streams.max(1) as f64 * effective_fps(max_fps) * MAX_BPP)
+            as u64)
+            .min(max_cap) as u32;
         // The floor must never exceed the ceiling (a tiny stream, or a
         // `--bitrate` cap below the floor), or the clamps panic.
         self.min = (((pixels as f64 * MIN_BPP * 5.0) as u64).max(100_000) as u32)
@@ -1264,5 +1367,49 @@ mod tests {
         let before = ctl.target();
         ctl.reconfigure(1280 * 720, 1, 15);
         assert_eq!(ctl.target(), before.clamp(ctl.min, ctl.effective_max()));
+    }
+
+    #[test]
+    fn default_max_fps_ladder_matches_levels() {
+        let ladder = Ladder::for_max_fps(60);
+        assert_eq!(ladder.levels.len(), LEVELS.len());
+        assert_eq!(ladder.index(), 1);
+        assert_eq!(ladder.level().fps_cap, 30);
+
+        let ladder_240 = Ladder::for_max_fps(240);
+        assert_eq!(ladder_240.level().fps_cap, 30);
+        assert_eq!(ladder_240.levels[0].fps_cap, 240);
+        assert_eq!(ladder_240.levels[1].fps_cap, 120);
+        assert_eq!(ladder_240.levels[2].fps_cap, 60);
+    }
+
+    #[test]
+    fn high_fps_ladder_climbs_and_steps_down_on_congestion() {
+        let mut ladder = Ladder::for_max_fps(240);
+        let mut link = LinkEstimator::new();
+        let mut now = Instant::now();
+        let pixels = 2560 * 1440;
+        let feed = |link: &mut LinkEstimator, now: &mut Instant, bytes: usize, rtt_ms: u64| {
+            for id in 0..8u64 {
+                let frame_id = id + (now.elapsed().as_nanos() as u64);
+                link.on_sent(*now, frame_id, bytes, false);
+                *now += Duration::from_millis(rtt_ms);
+                link.on_ack(*now, frame_id);
+            }
+        };
+
+        feed(&mut link, &mut now, 120_000, 1);
+        assert!(ladder
+            .consider(now, &link, true, false, pixels, true, true, 240)
+            .is_some());
+        assert_eq!(ladder.level().fps_cap, 240);
+
+        let mut slow = LinkEstimator::new();
+        let mut slow_now = now;
+        feed(&mut slow, &mut slow_now, 15_000, 10);
+        assert!(ladder
+            .consider(slow_now, &slow, false, true, pixels, true, true, 240)
+            .is_some());
+        assert!(ladder.level().fps_cap < 240);
     }
 }

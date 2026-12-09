@@ -120,11 +120,14 @@ Changing the clipboard cancels unfinished pastes from this machine to the
 remote host. Wait for a file paste to finish before copying something else. Switching
 tabs also cancels unfinished pastes to the tab you leave.
 
-**Slow links.** gliff measures the link and lowers the frame rate, then the
-colour detail, then the resolution, and raises them again when there is
-room. Two flags change the video, and you pass them to the server through
-`--server-bin`: `--low-bandwidth` sends 4:2:0 colour from the start, and
-`--full-chroma` keeps 4:4:4 on a server that encodes on the CPU.
+**Slow links and frame rate.** gliff measures the link and lowers the frame
+rate, then the colour detail, then the resolution, and raises them again when
+there is room. Three flags change the video, and you pass them to the server
+through `--server-bin`: `--low-bandwidth` sends 4:2:0 colour from the start,
+`--full-chroma` keeps 4:4:4 on a server that encodes on the CPU, and
+`--max-fps` (or `GLIFF_MAX_FPS`, 5 to 240, default 60) sets the frame-rate
+ceiling; values above 60 also ask headless outputs to render at that refresh
+rate.
 
 ```
 gliff --server-bin 'gliff-server --low-bandwidth' user@host

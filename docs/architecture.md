@@ -183,10 +183,14 @@ Every crate with `unsafe` documents the safety requirements at each block.
   after two consecutive evaluations of sustained queueing while blocked —
   one TCP loss-recovery stall never cuts. A future UDP transport feeds the
   same estimator inputs (bytes sent, acks, a blocked marker).
-  Above the controller a ladder of seven levels degrades frame rate first
-  (60, 30, 15 fps), then drops the auxiliary chroma stream, then falls to
-  10 fps, then halves the resolution, with 5 fps as the floor; the level is
-  chosen from affordable bits per pixel at the measured rate. During slow start the ladder moves
+  Above the controller a ladder degrades frame rate first (from `--max-fps`,
+  default 60, adding an intermediate 120 fps rung when `--max-fps` is above
+  120, then 60, 30 and 15 fps), then drops the auxiliary chroma stream, then
+  falls to 10 fps, then halves the resolution, with 5 fps as the floor; the
+  level is chosen from affordable bits per pixel at the measured rate. When
+  `--max-fps` is above 60, headless outputs also request that refresh rate from
+  the compositor (falling back to 60 Hz if refused). During slow start the
+  ladder moves
   freely (the seed jump), so a LAN reaches full quality in under a second
   and a slow link lands on its level at the first real measurement; after
   that, step-ups need 1.25x headroom and a hold that doubles on a flap. The

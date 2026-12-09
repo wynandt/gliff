@@ -76,6 +76,30 @@ struct Cli {
     /// GLIFF_CAPTURE environment variable.
     #[arg(long, value_parser = ["auto", "dmabuf", "shm"])]
     capture: Option<String>,
+    /// Maximum frame rate the server will drive (5 to 240, default 60).
+    /// Overrides the GLIFF_MAX_FPS environment variable.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(5..=240))]
+    max_fps: Option<u32>,
+}
+
+const DEFAULT_MAX_FPS: u32 = 60;
+const MIN_MAX_FPS: u32 = 5;
+const MAX_MAX_FPS: u32 = 240;
+
+fn resolve_max_fps(cli: Option<u32>, env: Option<&str>) -> u32 {
+    if let Some(fps) = cli {
+        return fps;
+    }
+    if let Some(raw) = env {
+        match raw.trim().parse::<u32>() {
+            Ok(fps) if (MIN_MAX_FPS..=MAX_MAX_FPS).contains(&fps) => return fps,
+            _ => tracing::warn!(
+                value = raw,
+                "GLIFF_MAX_FPS must be an integer between {MIN_MAX_FPS} and {MAX_MAX_FPS}; ignoring"
+            ),
+        }
+    }
+    DEFAULT_MAX_FPS
 }
 
 fn main() -> Result<()> {
@@ -108,6 +132,7 @@ fn main() -> Result<()> {
         video: gliff_sw::VideoMode::resolve(cli.video.as_deref()),
         full_chroma: cli.full_chroma,
         capture: hypr_capture::CaptureMode::resolve(cli.capture.as_deref()),
+        max_fps: resolve_max_fps(cli.max_fps, std::env::var("GLIFF_MAX_FPS").ok().as_deref()),
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -208,5 +233,25 @@ mod tests {
             validate_listen_addresses(&[local[0], "0.0.0.0:9000".parse().unwrap()], false).is_err()
         );
         assert!(validate_listen_addresses(&[], false).is_err());
+    }
+
+    #[test]
+    fn resolve_max_fps_defaults_to_60_and_ignores_invalid_env() {
+        assert_eq!(resolve_max_fps(None, None), 60);
+        assert_eq!(resolve_max_fps(Some(120), Some("90")), 120);
+        assert_eq!(resolve_max_fps(None, Some("144")), 144);
+        assert_eq!(resolve_max_fps(None, Some("240")), 240);
+        assert_eq!(resolve_max_fps(None, Some("")), 60);
+        assert_eq!(resolve_max_fps(None, Some("fast")), 60);
+        assert_eq!(resolve_max_fps(None, Some("4")), 60);
+        assert_eq!(resolve_max_fps(None, Some("241")), 60);
+    }
+
+    #[test]
+    fn cli_max_fps_validates_range() {
+        let ok = Cli::try_parse_from(["gliff-server", "--max-fps", "240"]).unwrap();
+        assert_eq!(ok.max_fps, Some(240));
+        assert!(Cli::try_parse_from(["gliff-server", "--max-fps", "4"]).is_err());
+        assert!(Cli::try_parse_from(["gliff-server", "--max-fps", "241"]).is_err());
     }
 }

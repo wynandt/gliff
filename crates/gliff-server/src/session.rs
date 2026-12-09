@@ -45,6 +45,8 @@ pub struct Config {
     pub full_chroma: bool,
     /// What the capture ring is made of; `Shm` implies the CPU tier.
     pub capture: CaptureMode,
+    /// Session-wide frame-rate ceiling (5 to 240, default 60).
+    pub max_fps: u32,
 }
 
 /// Events from the capture thread.
@@ -144,8 +146,9 @@ where
             features: features(),
         })
         .await?;
-    let ladder = Ladder::new(START_LEVEL);
-    let start_fps = ladder.level().fps_cap.min(MAX_FPS);
+    let max_fps = cfg.max_fps;
+    let ladder = Ladder::for_max_fps(max_fps);
+    let start_fps = ladder.level().fps_cap.min(max_fps);
     let fps_cmd = start_fps;
     let (enc_ev_tx, mut enc_ev_rx) = mpsc::unbounded_channel();
     let started = EncoderWorker::start(
@@ -156,6 +159,7 @@ where
             low_bandwidth: cfg.low_bandwidth,
             full_chroma: cfg.full_chroma,
             bitrate: cfg.bitrate,
+            max_fps,
             caps: caps.clone(),
             output_size: (output.width, output.height),
             start_fps,
@@ -274,6 +278,7 @@ where
         capture_asked: true,
         blocked_noted: false,
         frame_id: 0,
+        max_fps,
         fps_cmd,
         encode_us: 0.0,
         next_send_at: Instant::now(),
@@ -667,6 +672,7 @@ struct Session {
     /// controller.
     blocked_noted: bool,
     frame_id: u64,
+    max_fps: u32,
     /// The one commanded cadence: the pace timer and the encoder's
     /// programmed frame rate both use it.
     fps_cmd: u32,
@@ -691,11 +697,6 @@ struct Session {
     cursor_shape_id: u32,
 }
 
-/// The session-wide fps ceiling; ladder levels cap below it.
-const MAX_FPS: u32 = 60;
-/// The starting ladder level: 30 fps, full quality. It halves the first
-/// burst against level 0 while the controller measures available capacity.
-const START_LEVEL: usize = 1;
 /// Still-picture refinement: at most this many re-encodes of an unchanged
 /// frame, at least this far apart.
 const MAX_REFINES: u8 = 8;
@@ -745,7 +746,7 @@ impl Session {
                     pixels,
                     dual,
                     can_drop_aux,
-                    MAX_FPS,
+                    self.max_fps,
                 ) {
                     tracing::info!(
                         level,
@@ -866,10 +867,14 @@ impl Session {
             return Ok(());
         }
         tracing::info!(width, height, scale, "resizing headless output");
-        if let Err(e) = self
-            .instance
-            .set_monitor_mode(&self.output.name, width, height, 60, scale)
-        {
+        if let Err(e) = set_headless_mode(
+            &self.instance,
+            &self.output.name,
+            width,
+            height,
+            self.max_fps,
+            scale,
+        ) {
             tracing::warn!(error = %e, "could not resize the headless output");
             return Ok(());
         }
@@ -896,9 +901,15 @@ impl Session {
                 self.output.width = old_w;
                 self.output.height = old_h;
                 let s = self.output.scale;
-                self.instance
-                    .set_monitor_mode(&self.output.name, old_w, old_h, 60, s)
-                    .ok();
+                set_headless_mode(
+                    &self.instance,
+                    &self.output.name,
+                    old_w,
+                    old_h,
+                    self.max_fps,
+                    s,
+                )
+                .ok();
                 self.wait_for_mode(old_w, old_h, s).await;
                 self.inject(self.output.logical_extent());
                 return Ok(());
@@ -1242,7 +1253,7 @@ impl Session {
 
     /// The ladder level's frame-rate ceiling, bounded by the session's.
     fn fps_cap(&self) -> u32 {
-        self.ladder.level().fps_cap.min(MAX_FPS)
+        self.ladder.level().fps_cap.min(self.max_fps)
     }
 
     /// A rung may only drop the auxiliary stream when the client can
@@ -1266,9 +1277,9 @@ impl Session {
     /// can sustain.
     fn update_fps_cmd(&mut self) {
         let sustainable = if self.encode_us > 0.0 {
-            (1e6 / (self.encode_us * 1.1)).clamp(5.0, MAX_FPS as f64) as u32
+            (1e6 / (self.encode_us * 1.1)).clamp(5.0, self.max_fps as f64) as u32
         } else {
-            MAX_FPS
+            self.max_fps
         };
         self.fps_cmd = self.fps_cap().min(sustainable).max(1);
     }
@@ -1310,7 +1321,7 @@ impl Session {
         }
         let streams = if chroma == ChromaMode::Dual420 { 2 } else { 1 };
         self.ctl
-            .reconfigure(want.0 as u64 * want.1 as u64, streams, MAX_FPS);
+            .reconfigure(want.0 as u64 * want.1 as u64, streams, self.max_fps);
         let settings = encoder_settings(
             want.0,
             want.1,
@@ -1396,7 +1407,7 @@ impl Session {
         self.ctl.reconfigure(
             self.stream.0 as u64 * self.stream.1 as u64,
             streams,
-            MAX_FPS,
+            self.max_fps,
         );
         self.settings = encoder_settings(
             self.stream.0,
@@ -1421,6 +1432,7 @@ struct WorkerStart {
     low_bandwidth: bool,
     full_chroma: bool,
     bitrate: Option<u32>,
+    max_fps: u32,
     caps: ClientCaps,
     output_size: (u32, u32),
     start_fps: u32,
@@ -1811,7 +1823,7 @@ impl VideoStart {
         let ctl = RateController::new(
             stream.0 as u64 * stream.1 as u64,
             streams,
-            MAX_FPS,
+            start.max_fps,
             start.bitrate,
         );
         let settings = encoder_settings(
@@ -2216,7 +2228,7 @@ fn setup_output(
     })?;
     let width = caps.max_width.clamp(320, 1920) & !1;
     let height = caps.max_height.clamp(240, 1080) & !1;
-    if let Err(e) = instance.set_monitor_mode(&output.name, width, height, 60, 1.0) {
+    if let Err(e) = set_headless_mode(instance, &output.name, width, height, cfg.max_fps, 1.0) {
         tracing::warn!(error = %e, "could not set the headless output mode");
     }
     // Hyprland applies the mode asynchronously; stream whatever it settled
@@ -2240,6 +2252,34 @@ fn setup_output(
     // An output added while the remote sleeps comes up switched off.
     output.awake = Some(KeepAwake::start(instance.clone(), output.name.clone())?);
     Ok(output)
+}
+
+/// Request `max_fps` Hz on headless outputs above 60 Hz, falling back to 60 Hz
+/// if the compositor refuses the higher refresh rate.
+fn set_headless_mode(
+    instance: &hypr_ipc::Instance,
+    name: &str,
+    width: u32,
+    height: u32,
+    max_fps: u32,
+    scale: f32,
+) -> Result<()> {
+    let want_hz = max_fps.max(60);
+    if want_hz > 60 {
+        if instance
+            .set_monitor_mode(name, width, height, want_hz, scale)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        tracing::debug!(
+            want_hz,
+            "compositor refused high refresh rate; falling back to 60 Hz"
+        );
+    }
+    instance
+        .set_monitor_mode(name, width, height, 60, scale)
+        .map_err(Into::into)
 }
 
 /// The lowest `gliff-N` no screen uses and no other session holds. A session
@@ -2779,6 +2819,7 @@ mod tests {
                 low_bandwidth: false,
                 full_chroma: false,
                 bitrate: None,
+                max_fps: 60,
                 caps,
                 output_size: (640, 360),
                 start_fps: 30,
