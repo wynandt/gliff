@@ -18,16 +18,15 @@ layout(set = 0, binding = 3, r8)  uniform writeonly image2D aux_y;
 layout(set = 0, binding = 4, rg8) uniform writeonly image2D aux_uv;
 layout(push_constant) uniform Push { int width; int height; int has_aux; int transform; } pc;
 
-vec3 px(int x, int y) {
-    vec2 uv = (vec2(clamp(x, 0, pc.width - 1), clamp(y, 0, pc.height - 1)) + 0.5) / vec2(pc.width, pc.height);
+vec3 px(int x, int y, vec2 inv_dst, vec2 crop_scale) {
+    vec2 uv = (vec2(clamp(x, 0, pc.width - 1), clamp(y, 0, pc.height - 1)) + 0.5) * inv_dst;
     if ((pc.transform & 4) != 0) uv.x = 1.0 - uv.x;
     switch (pc.transform & 3) {
         case 1: uv = vec2(uv.y, 1.0 - uv.x); break;
         case 2: uv = 1.0 - uv; break;
         case 3: uv = vec2(1.0 - uv.y, uv.x); break;
     }
-    ivec2 size = textureSize(src, 0);
-    uv *= vec2(size & ~1) / vec2(size);
+    uv *= crop_scale;
     return texture(src, uv).rgb * 255.0;
 }
 
@@ -36,7 +35,21 @@ void main() {
     int by = int(gl_GlobalInvocationID.y);
     int x = 2 * bx, y = 2 * by;
     if (x >= pc.width || y >= pc.height) return;
-    vec3 c00 = px(x, y), c10 = px(x + 1, y), c01 = px(x, y + 1), c11 = px(x + 1, y + 1);
+    ivec2 size = textureSize(src, 0);
+    vec3 c00, c10, c01, c11;
+    if (pc.transform == 0 && (size & ~1) == ivec2(pc.width, pc.height)) {
+        c00 = texelFetch(src, ivec2(x,     y    ), 0).rgb * 255.0;
+        c10 = texelFetch(src, ivec2(x + 1, y    ), 0).rgb * 255.0;
+        c01 = texelFetch(src, ivec2(x,     y + 1), 0).rgb * 255.0;
+        c11 = texelFetch(src, ivec2(x + 1, y + 1), 0).rgb * 255.0;
+    } else {
+        vec2 inv_dst = 1.0 / vec2(pc.width, pc.height);
+        vec2 crop_scale = vec2(size & ~1) / vec2(size);
+        c00 = px(x,     y,     inv_dst, crop_scale);
+        c10 = px(x + 1, y,     inv_dst, crop_scale);
+        c01 = px(x,     y + 1, inv_dst, crop_scale);
+        c11 = px(x + 1, y + 1, inv_dst, crop_scale);
+    }
     imageStore(main_y, ivec2(x, y),         vec4(luma(c00)));
     imageStore(main_y, ivec2(x + 1, y),     vec4(luma(c10)));
     imageStore(main_y, ivec2(x, y + 1),     vec4(luma(c01)));
