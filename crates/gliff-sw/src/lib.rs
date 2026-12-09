@@ -244,6 +244,8 @@ impl YUVSource for I420 {
 pub struct Encoder {
     main: H264Encoder,
     aux: Option<H264Encoder>,
+    main_buf: I420,
+    aux_buf: Option<I420>,
     settings: EncoderSettings,
     frames: u64,
     /// When the encoders were last created; every creation costs a keyframe.
@@ -257,9 +259,12 @@ impl Encoder {
     pub fn new(settings: EncoderSettings, dual: bool) -> Result<Self> {
         let main = new_h264_encoder(&settings)?;
         let aux = dual.then(|| new_h264_encoder(&settings)).transpose()?;
+        let (w, h) = (settings.width as usize, settings.height as usize);
         Ok(Self {
             main,
             aux,
+            main_buf: I420::new(w, h),
+            aux_buf: dual.then(|| I420::new(w, h)),
             settings,
             frames: 0,
             rebuilt_at: std::time::Instant::now(),
@@ -302,13 +307,12 @@ impl Encoder {
 
     /// Encode packed BGRA pixels of exactly `settings` size, tightly packed.
     pub fn encode_bgra(&mut self, bgra: &[u8], force_keyframe: bool) -> Result<EncodedFrame> {
-        let (w, h) = (self.settings.width as usize, self.settings.height as usize);
-        let (main_i420, aux_i420) = if self.aux.is_some() {
-            let (m, a) = convert::split_yuv444(&convert::bgra_to_yuv444(bgra, w * 4, w, h));
-            (m, Some(a))
+        let w = self.settings.width as usize;
+        if let Some(aux_buf) = &mut self.aux_buf {
+            convert::bgra_to_dual_i420_into(bgra, w * 4, &mut self.main_buf, aux_buf);
         } else {
-            (convert::bgra_to_i420(bgra, w * 4, w, h), None)
-        };
+            convert::bgra_to_i420_into(bgra, w * 4, &mut self.main_buf);
+        }
         let ts = Timestamp::from_millis(self.frames * 1000 / self.settings.framerate.max(1) as u64);
         self.frames += 1;
         if force_keyframe {
@@ -317,16 +321,31 @@ impl Encoder {
                 a.force_intra_frame();
             }
         }
-        let (main, keyframe) = encode_i420(&mut self.main, &main_i420, ts)?;
-        let aux = match (&mut self.aux, &aux_i420) {
-            (Some(enc), Some(i420)) => Some(encode_i420(enc, i420, ts)?.0),
-            _ => None,
-        };
-        Ok(EncodedFrame {
-            main,
-            aux,
-            keyframe,
-        })
+        match (&mut self.aux, &self.aux_buf) {
+            (Some(aux_enc), Some(aux_buf)) => {
+                let main_enc = &mut self.main;
+                let main_buf = &self.main_buf;
+                let (main_res, aux_res) = rayon::join(
+                    || encode_i420(main_enc, main_buf, ts),
+                    || encode_i420(aux_enc, aux_buf, ts),
+                );
+                let (main, keyframe) = main_res?;
+                let (aux, _) = aux_res?;
+                Ok(EncodedFrame {
+                    main,
+                    aux: Some(aux),
+                    keyframe,
+                })
+            }
+            _ => {
+                let (main, keyframe) = encode_i420(&mut self.main, &self.main_buf, ts)?;
+                Ok(EncodedFrame {
+                    main,
+                    aux: None,
+                    keyframe,
+                })
+            }
+        }
     }
 }
 
