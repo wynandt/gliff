@@ -804,15 +804,42 @@ mod tests {
 
     /// A GPU that decodes, or `None` to skip.
     fn decode_gpu() -> Option<Arc<Gpu>> {
-        let Ok(gpu) = Gpu::open(None) else {
-            eprintln!("no GPU; skipping");
-            return None;
+        let env_node = std::env::var_os("GLIFF_RENDER_NODE").map(std::path::PathBuf::from);
+        let candidates: Vec<Option<std::path::PathBuf>> = match env_node {
+            Some(path) => vec![Some(path)],
+            None => {
+                let mut nodes: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/dri")
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("renderD"))
+                    })
+                    .collect();
+                nodes.sort();
+                std::iter::once(None)
+                    .chain(nodes.into_iter().map(Some))
+                    .collect()
+            }
         };
-        if !gpu.can_decode() {
-            eprintln!("no VA-API decoder; skipping");
-            return None;
+        for node in candidates {
+            let Ok(gpu) = Gpu::open(node.as_deref()) else {
+                continue;
+            };
+            // `nvidia-vaapi-driver` (NVDEC EGL backend) hangs or exports
+            // multi-object dmabufs unsupported by the VA-API decode path
+            // (see docs/hardware-quirks.md).
+            if !gpu.can_decode() || gpu.va.vendor.contains("NVDEC") {
+                continue;
+            }
+            return Some(gpu);
         }
-        Some(gpu)
+        eprintln!("no supported VA-API decoder GPU; skipping");
+        None
     }
 
     /// A hardware encoder, or `None` to skip: a device may decode without
