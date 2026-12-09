@@ -199,14 +199,17 @@ Every crate with `unsafe` documents the safety requirements at each block.
   below a fifth of the frame budget), so a picture that arrived soft under
   a low starting budget converges to sharp.
 
-- **Threading.** Each pipeline lives on one thread: the server loop and the
-  client decode worker are current-thread tokio runtimes that own their
-  `gliff-vk` objects. Capture and input each own a Wayland connection on their
-  own calloop thread and talk to the async side through channels; the capture
-  thread hands the whole `CapturedFrame` (its dmabuf) to the encoder, which
-  releases the ring slot when the encode has finished. On both peers, reads and
-  writes run on separate tasks so an input burst cannot starve video and a
-  blocked write cannot block reads.
+- **Threading.** Each video pipeline lives on one thread: the server runs its
+  encoder and `gliff-vk` objects on a dedicated `gliff-encode` thread so
+  encoding does not stall the session's current-thread tokio loop (input,
+  acks, capture scheduling and writes), while the client decode worker is a
+  current-thread tokio runtime that owns its `gliff-vk` objects. Capture and
+  input each own a Wayland connection on their own calloop thread and talk to
+  the async side through channels; the capture thread hands the whole
+  `CapturedFrame` (its dmabuf) through the session to the encoder worker, which
+  returns it after the encode finishes so the ring slot is released in order.
+  On both peers, reads and writes run on separate tasks so an input burst
+  cannot starve video and a blocked write cannot block reads.
 
 - **Client display.** The decode worker exports each finished BGRX image as a
   linear dmabuf and the UI wraps it in a `GdkDmabufTexture` on a
