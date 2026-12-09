@@ -32,29 +32,39 @@ pub(crate) struct Caps {
     pub(crate) max_extent: (u32, u32),
     pub(crate) std_header: vk::ExtensionProperties,
     pub(crate) bitstream_alignment: u64,
-    /// Whether the driver took the profile with its usage hints; every
-    /// later use of the profile must pass the same.
-    pub(crate) usage_hints: bool,
+    /// Tuning mode chained in `VkVideoEncodeUsageInfoKHR`, or `None` when the
+    /// driver refused all hinted profiles; every later use of the profile must
+    /// pass the same.
+    pub(crate) tuning: Option<vk::VideoEncodeTuningModeKHR>,
 }
 
+const TUNING_ORDER: [Option<vk::VideoEncodeTuningModeKHR>; 3] = [
+    Some(vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY),
+    Some(vk::VideoEncodeTuningModeKHR::LOW_LATENCY),
+    None,
+];
+
 /// Build the encode profile (High, 4:2:0, 8-bit) and hand it to `f`. With
-/// `usage_hints` it also chains the usage info (desktop streaming at
-/// ultra-low latency). The chain lives on this stack frame, so every use
-/// gets a fresh, identical copy.
-fn with_profile<R>(usage_hints: bool, f: impl FnOnce(&mut vk::VideoProfileInfoKHR) -> R) -> R {
+/// `Some(tuning)` it also chains the usage info (desktop streaming with that
+/// tuning mode). The chain lives on this stack frame, so every use gets a
+/// fresh, identical copy.
+fn with_profile<R>(
+    tuning: Option<vk::VideoEncodeTuningModeKHR>,
+    f: impl FnOnce(&mut vk::VideoProfileInfoKHR) -> R,
+) -> R {
     let mut h264 = vk::VideoEncodeH264ProfileInfoKHR::default()
         .std_profile_idc(sv::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH);
     let mut usage = vk::VideoEncodeUsageInfoKHR::default()
         .video_usage_hints(vk::VideoEncodeUsageFlagsKHR::STREAMING)
         .video_content_hints(vk::VideoEncodeContentFlagsKHR::DESKTOP)
-        .tuning_mode(vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY);
+        .tuning_mode(tuning.unwrap_or(vk::VideoEncodeTuningModeKHR::DEFAULT));
     let mut profile = vk::VideoProfileInfoKHR::default()
         .video_codec_operation(vk::VideoCodecOperationFlagsKHR::ENCODE_H264)
         .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
         .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
         .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
         .push_next(&mut h264);
-    if usage_hints {
+    if tuning.is_some() {
         profile = profile.push_next(&mut usage);
     }
     f(&mut profile)
@@ -62,10 +72,10 @@ fn with_profile<R>(usage_hints: bool, f: impl FnOnce(&mut vk::VideoProfileInfoKH
 
 /// Like `with_profile`, as the one-entry profile list images and buffers take.
 fn with_profile_list<R>(
-    usage_hints: bool,
+    tuning: Option<vk::VideoEncodeTuningModeKHR>,
     f: impl FnOnce(&mut vk::VideoProfileListInfoKHR) -> R,
 ) -> R {
-    with_profile(usage_hints, |p| {
+    with_profile(tuning, |p| {
         let profiles = [*p];
         let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
         f(&mut list)
@@ -98,30 +108,31 @@ pub(crate) fn family_encodes_h264(
 
 /// The driver's capabilities for the encode profile, or `None` when it
 /// refuses the profile or lacks what the encoder needs (CBR, NV12 input).
-/// The profile is asked for with its usage hints first, then without: the
-/// hints are optional, and some drivers refuse any profile that carries
-/// them (NVIDIA Pascal on 580).
+/// Tries ultra-low-latency, then low-latency (accepted by NVIDIA Pascal on 580
+/// where ultra-low-latency is refused), then an unhinted default profile.
 pub(crate) fn query_caps(
     entry: &ash::Entry,
     instance: &ash::Instance,
     pd: vk::PhysicalDevice,
 ) -> Option<Caps> {
     let fns = ash::khr::video_queue::Instance::new(entry, instance);
-    select_profile(|usage_hints| profile_caps(&fns, pd, usage_hints))
+    select_profile(|tuning| profile_caps(&fns, pd, tuning))
 }
 
-/// Retry without optional hints when the hinted profile is rejected or
-/// lacks required capabilities. Only a usable profile ends the search.
+/// Retry through less-strict optional hints when a hinted profile is rejected
+/// or lacks required capabilities. Only a usable profile ends the search.
 fn select_profile<T>(
-    mut query: impl FnMut(bool) -> std::result::Result<Option<T>, vk::Result>,
+    mut query: impl FnMut(
+        Option<vk::VideoEncodeTuningModeKHR>,
+    ) -> std::result::Result<Option<T>, vk::Result>,
 ) -> Option<T> {
-    for usage_hints in [true, false] {
-        match query(usage_hints) {
+    for tuning in TUNING_ORDER {
+        match query(tuning) {
             Ok(Some(caps)) => return Some(caps),
             Ok(None) => {}
             Err(r) => tracing::debug!(
                 result = ?r,
-                usage_hints,
+                ?tuning,
                 "vulkan video: h264 encode profile refused"
             ),
         }
@@ -134,9 +145,9 @@ fn select_profile<T>(
 fn profile_caps(
     fns: &ash::khr::video_queue::Instance,
     pd: vk::PhysicalDevice,
-    usage_hints: bool,
+    tuning: Option<vk::VideoEncodeTuningModeKHR>,
 ) -> std::result::Result<Option<Caps>, vk::Result> {
-    with_profile(usage_hints, |profile| {
+    with_profile(tuning, |profile| {
         let mut h264 = vk::VideoEncodeH264CapabilitiesKHR::default();
         let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
         let mut caps = vk::VideoCapabilitiesKHR::default()
@@ -156,7 +167,7 @@ fn profile_caps(
                 .min_bitstream_buffer_size_alignment
                 .max(caps.min_bitstream_buffer_offset_alignment)
                 .max(1),
-            usage_hints,
+            tuning,
         };
         let (dpb_slots, active_refs) = (caps.max_dpb_slots, caps.max_active_reference_pictures);
         if !encode
@@ -174,7 +185,7 @@ fn profile_caps(
             tracing::debug!("vulkan video: encoder input is not NV12");
             return Ok(None);
         }
-        tracing::debug!(usage_hints, "vulkan video: h264 encode profile taken");
+        tracing::debug!(?tuning, "vulkan video: h264 encode profile taken");
         Ok(Some(found))
     })
 }
@@ -279,7 +290,7 @@ impl VkH264Encoder {
         // the returned encoder and destroyed in `Drop`; on an early error
         // the partially built encoder is dropped the same way.
         unsafe {
-            let session = with_profile(video.usage_hints, |profile| {
+            let session = with_profile(video.tuning, |profile| {
                 let info = vk::VideoSessionCreateInfoKHR::default()
                     .queue_family_index(video.family)
                     .video_profile(profile)
@@ -300,7 +311,7 @@ impl VkH264Encoder {
                 session,
                 session_memory: Vec::new(),
                 parameters: vk::VideoSessionParametersKHR::null(),
-                input: with_profile_list(video.usage_hints, |list| {
+                input: with_profile_list(video.tuning, |list| {
                     Image::video_nv12(
                         gpu,
                         cw,
@@ -311,7 +322,7 @@ impl VkH264Encoder {
                     )
                 })?,
                 dpb: [
-                    with_profile_list(video.usage_hints, |list| {
+                    with_profile_list(video.tuning, |list| {
                         Image::video_nv12(
                             gpu,
                             cw,
@@ -320,7 +331,7 @@ impl VkH264Encoder {
                             list,
                         )
                     })?,
-                    with_profile_list(video.usage_hints, |list| {
+                    with_profile_list(video.tuning, |list| {
                         Image::video_nv12(
                             gpu,
                             cw,
@@ -330,7 +341,7 @@ impl VkH264Encoder {
                         )
                     })?,
                 ],
-                bitstream: with_profile_list(video.usage_hints, |list| {
+                bitstream: with_profile_list(video.tuning, |list| {
                     let size = ((cw * ch * 2) as u64)
                         .max(1 << 20)
                         .next_multiple_of(video.bitstream_alignment.max(4096));
@@ -361,7 +372,7 @@ impl VkH264Encoder {
             enc.bind_session_memory()?;
             enc.create_parameters()?;
             enc.parameter_sets = enc.encoded_parameter_sets()?;
-            enc.query_pool = with_profile(video.usage_hints, |profile| {
+            enc.query_pool = with_profile(video.tuning, |profile| {
                 let mut feedback = vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR::default()
                     .encode_feedback_flags(
                         vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BUFFER_OFFSET
@@ -950,64 +961,83 @@ fn has_start_code(data: &[u8]) -> bool {
 mod profile_tests {
     use super::*;
 
+    const ULL: Option<vk::VideoEncodeTuningModeKHR> =
+        Some(vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY);
+    const LL: Option<vk::VideoEncodeTuningModeKHR> =
+        Some(vk::VideoEncodeTuningModeKHR::LOW_LATENCY);
+
     #[test]
     fn accepted_hinted_profiles_are_used_without_retrying() {
         let mut attempts = Vec::new();
         assert_eq!(
-            select_profile(|hints| {
-                attempts.push(hints);
-                Ok(Some(hints))
+            select_profile(|tuning| {
+                attempts.push(tuning);
+                Ok(Some(tuning))
             }),
-            Some(true)
+            Some(ULL)
         );
-        assert_eq!(attempts, [true]);
+        assert_eq!(attempts, [ULL]);
     }
 
     #[test]
-    fn rejected_hints_retry_once_and_select_the_unhinted_profile() {
+    fn rejected_ultra_low_latency_falls_back_to_low_latency_then_default() {
         let mut attempts = Vec::new();
         assert_eq!(
-            select_profile(|hints| {
-                attempts.push(hints);
-                if hints {
+            select_profile(|tuning| {
+                attempts.push(tuning);
+                if tuning == ULL {
                     Err(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR)
                 } else {
-                    Ok(Some(hints))
+                    Ok(Some(tuning))
                 }
             }),
-            Some(false)
+            Some(LL)
         );
-        assert_eq!(attempts, [true, false]);
+        assert_eq!(attempts, [ULL, LL]);
+
+        let mut attempts = Vec::new();
+        assert_eq!(
+            select_profile(|tuning| {
+                attempts.push(tuning);
+                if tuning.is_some() {
+                    Err(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR)
+                } else {
+                    Ok(Some(tuning))
+                }
+            }),
+            Some(None)
+        );
+        assert_eq!(attempts, [ULL, LL, None]);
     }
 
     #[test]
     fn an_accepted_but_unusable_hinted_profile_can_fall_back() {
         let mut attempts = Vec::new();
         assert_eq!(
-            select_profile(|hints| {
-                attempts.push(hints);
-                Ok(if hints { None } else { Some(hints) })
+            select_profile(|tuning| {
+                attempts.push(tuning);
+                Ok(if tuning.is_some() { None } else { Some(tuning) })
             }),
-            Some(false)
+            Some(None)
         );
-        assert_eq!(attempts, [true, false]);
+        assert_eq!(attempts, [ULL, LL, None]);
     }
 
     #[test]
     fn missing_required_capabilities_also_retry_without_hints() {
         let mut attempts = Vec::new();
-        let selected: Option<()> = select_profile(|hints| {
-            attempts.push(hints);
+        let selected: Option<()> = select_profile(|tuning| {
+            attempts.push(tuning);
             Ok(None)
         });
         assert_eq!(selected, None);
-        assert_eq!(attempts, [true, false]);
+        assert_eq!(attempts, [ULL, LL, None]);
         let mut attempts = Vec::new();
-        let selected: Option<()> = select_profile(|hints| {
-            attempts.push(hints);
+        let selected: Option<()> = select_profile(|tuning| {
+            attempts.push(tuning);
             Err(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR)
         });
         assert_eq!(selected, None);
-        assert_eq!(attempts, [true, false]);
+        assert_eq!(attempts, [ULL, LL, None]);
     }
 }
