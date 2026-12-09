@@ -1273,13 +1273,22 @@ impl Session {
         self.link.on_sent(t0, self.frame_id, total, app_limited);
         self.note_encode_time(enc_us as f64);
         // Pace from the encode start so a slow encode adds no extra wait;
-        // after an idle gap or a stall the cadence restarts one interval
-        // after this encode, so resuming never sends a burst.
+        // advance the slot when on cadence so tokio's ~1 ms deadline rounding
+        // cannot drift 60 fps down to ~57 fps, and re-anchor after a stall or
+        // idle gap so resuming never sends a burst.
         let interval = self.frame_interval();
-        self.next_send_at = (self.next_send_at + interval).max(t0 + interval);
+        self.next_send_at = advance_pace_slot(self.next_send_at, t0, interval);
         self.blocked_noted = false;
         self.frame_id += 1;
         Ok(Some(total))
+    }
+}
+
+fn advance_pace_slot(next_send_at: Instant, started_at: Instant, interval: Duration) -> Instant {
+    if started_at.saturating_duration_since(next_send_at) >= interval / 2 {
+        started_at + interval
+    } else {
+        next_send_at + interval
     }
 }
 
@@ -2207,5 +2216,28 @@ mod tests {
         assert_eq!(headless_target(16384, 16384, 1.0), (2880, 2880));
         assert_eq!(headless_target(u32::MAX, u32::MAX, 1.5), (2880, 2880));
         assert_eq!(headless_target(8192, 4608, 1.25), (3840, 2160));
+    }
+
+    #[test]
+    fn pace_slot_absorbs_timer_jitter_and_reanchors_after_idle() {
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let overshoot = Duration::from_millis(1);
+        let t0 = Instant::now();
+        let mut slot = t0;
+        for _ in 0..60 {
+            let started = slot + overshoot;
+            slot = advance_pace_slot(slot, started, interval);
+        }
+        let elapsed = slot.duration_since(t0);
+        assert!(
+            elapsed.abs_diff(Duration::from_secs(1)) < Duration::from_millis(1),
+            "60 frames with 1 ms timer overshoot should hold 60 fps, got {elapsed:?}"
+        );
+
+        let after_idle = slot + Duration::from_millis(500);
+        assert_eq!(
+            advance_pace_slot(slot, after_idle, interval),
+            after_idle + interval
+        );
     }
 }
