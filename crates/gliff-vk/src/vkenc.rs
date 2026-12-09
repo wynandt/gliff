@@ -426,8 +426,13 @@ impl VkH264Encoder {
         }
     }
 
-    /// Encode the input image. The caller must have finished writing it.
-    pub(crate) fn submit(&mut self, force_keyframe: bool) -> Result<PendingEncode> {
+    /// Encode the input image. The caller must have finished writing it, or
+    /// pass a timeline semaphore value that signals when the write completes.
+    pub(crate) fn submit(
+        &mut self,
+        force_keyframe: bool,
+        wait_timeline: Option<(vk::Semaphore, u64)>,
+    ) -> Result<PendingEncode> {
         let idr = force_keyframe || self.current_ref.is_none();
         if idr {
             if self.slots.iter().any(Option::is_some) {
@@ -644,8 +649,19 @@ impl VkH264Encoder {
             dev.end_command_buffer(cmd)
                 .map_err(|e| step_error("record the encode", e))?;
 
+            let waits: Vec<vk::SemaphoreSubmitInfo> = wait_timeline
+                .map(|(sem, val)| {
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(sem)
+                        .value(val)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                })
+                .into_iter()
+                .collect();
             let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
-            let submit = vk::SubmitInfo2::default().command_buffer_infos(&cmds);
+            let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
+                .command_buffer_infos(&cmds);
             // Reset only now: a fence reset before a failed submit would
             // never signal, and the next wait (or `Drop`) would hang.
             dev.reset_fences(&[self.fence])?;
